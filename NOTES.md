@@ -302,3 +302,41 @@ that proved the clamp is mandatory. `simple.mp4` has an audio stream — irrelev
 deaf, and the UI must not imply otherwise.
 
 Removed an empty stray `backend/requirements.txt`; the real one lives at the repo root per PLAN.md.
+
+---
+
+## M2 — Output schema (2026-08-05)
+
+`backend/schema.py`, Pydantic v2, `extra="forbid"` on every model including the nested ones.
+`SCHEMA_VERSION = 1`. `tests/test_schema.py`: **20 tests, all passing in 0.44 s**, and they import
+only `backend.schema` — they pass with `mlx_vlm` uninstalled, per hard rule 1.
+
+Beyond the plan's two required cases (valid round-trip, malformed raises), the malformed set
+covers the failure modes a 7B model actually produces: plausible-but-disallowed enum values
+(`"drizzle"`, `"dolly"`, `"underwater"`), `people_count: "two"` as a word, `null` where the plan
+mandates `[]`, a bare string where a list is required, and the **old `dict[str, float]` confidence
+shape** so a regression to it can't pass silently.
+
+Added beyond the plan's literal spec, all cheap and all defensible:
+- `people_count: int = Field(ge=0)` and `Detection.count: int | None = Field(ge=0)` — a negative
+  count is never a valid answer.
+- `Confidence` floats bounded `ge=0.0, le=1.0`.
+- `LocationType` / `Weather` / `CameraMovement` are named aliases, so the prompt, the grammar and
+  the UI quote one list instead of three hand-copied ones.
+
+### Grammar compile verified early (de-risks M5)
+
+The schema was redesigned specifically for grammar-friendliness, so it was worth proving the
+redesign works before building on it:
+
+```
+GRAMMAR COMPILED OK -> LLGuidanceLogitsProcessor
+```
+
+`build_json_schema_logits_processor(tokenizer, VideoAnalysis.model_json_schema())` compiles
+cleanly — including the `$defs`/`$ref` indirection Pydantic emits for the nested `Person`,
+`Detection` and `Confidence` models, the `int | None` union on `Detection.count`, and the numeric
+`ge`/`le` bounds. None of the constructs I was unsure about are rejected.
+
+This retires the main risk behind the M5 timebox. It does **not** prove the model produces *good*
+content under the grammar — that is what the unknown/empty-field fraction is for at M5.
