@@ -40,6 +40,12 @@ MIN_FRAMES = 4
 # engine.py asserts this against the live processor at load time.
 SIZE_FACTOR = 28
 
+# "I don't know what this is" content types. Not a claim that the file is not a
+# video, so they go to ffprobe rather than being rejected on the header.
+GENERIC_CONTENT_TYPES = frozenset(
+    {"application/octet-stream", "binary/octet-stream", "application/x-binary"}
+)
+
 # ffmpeg/ffprobe wall-clock ceilings. A hung ffmpeg must fail, not wedge the queue.
 PROBE_TIMEOUT_S = 30
 NORMALIZE_TIMEOUT_S = 180
@@ -192,7 +198,14 @@ def validate_upload(
     max_upload_mb: float,
 ) -> VideoMeta:
     """Reject before any decoding happens. Raises `VideoError`, returns the meta."""
-    if content_type and not content_type.startswith("video/"):
+    # The header is a hint, not the authority — ffprobe below is. Reject only types
+    # that positively claim to be something else, and let the generic binary types
+    # through: `curl -F file=@clip.mp4` sends `application/octet-stream`, and so do
+    # several browsers for less common containers. Rejecting those would fail the
+    # plain-curl case in PLAN.md M6 while doing nothing for actual safety.
+    if content_type and not (
+        content_type.startswith("video/") or content_type in GENERIC_CONTENT_TYPES
+    ):
         raise VideoError(
             "wrong_type",
             f"Expected a video file, got content type {content_type!r}.",

@@ -358,3 +358,31 @@ def test_normalize_caps_frames_on_a_long_clip(tmp_path):
         assert probe(result.path).duration_s == pytest.approx(90, rel=0.05)
     finally:
         result.path.unlink(missing_ok=True)
+
+@needs_ffmpeg
+def test_generic_content_type_is_accepted_and_left_to_ffprobe():
+    """`curl -F file=@clip.mp4` sends application/octet-stream.
+
+    PLAN.md M6's own acceptance command does exactly this. The header is a hint;
+    ffprobe is the authority.
+    """
+    meta = validate_upload(
+        SAMPLES / "simple.mp4",
+        content_type="application/octet-stream",
+        max_duration_s=60,
+        max_upload_mb=200,
+    )
+    assert meta.duration_s > 0
+
+
+@needs_ffmpeg
+def test_generic_content_type_does_not_smuggle_a_non_video_through(tmp_path):
+    """Accepting the header does not mean accepting the file."""
+    junk = tmp_path / "payload.mp4"
+    junk.write_bytes(b"definitely not a video" * 200)
+    with pytest.raises(VideoError) as exc:
+        validate_upload(
+            junk, content_type="application/octet-stream", max_duration_s=60, max_upload_mb=200
+        )
+    assert exc.value.code in {"unreadable", "no_video_stream"}
+    assert exc.value.http_status == 415

@@ -652,3 +652,82 @@ red-haired girl inspecting it; `text.mp4` reads the anthem text and the cursive 
 `people_count` on `motion.mp4` reads 4 against a visibly larger group — consistent with the
 `temporal_patch_size=2` caveat in CLAUDE.md, and a high-motion clip is exactly where that bites.
 Not chased at M5.
+
+---
+
+## M6 — FastAPI backend (2026-08-05)
+
+`backend/main.py`, `backend/jobs.py`, `backend/store.py`. Flat JSON files, no database.
+
+### Acceptance, against the real model
+
+```
+$ curl -s -F file=@samples/simple.mp4 localhost:8000/analyze
+{"job_id":"841cc5318e93","status":"queued","queue_position":0}
+```
+
+Polling showed `sampling → generating → done`, `progress` climbing, `elapsed_s` advancing;
+`GET /jobs/{id}/result` returned 200 with a valid `VideoAnalysis`, `schema_version: 2`,
+`prompt_version: "m5-constrained-5"`, timings and source metadata. One file in `data/results/`,
+`data/uploads/` empty afterwards.
+
+Two more uploads while the first was running queued correctly and ran one at a time.
+
+### `curl -F` does not send a video content type — the plan's own command was rejected
+
+```
+{"error":{"code":"wrong_type","message":"Expected a video file, got content type 'application/octet-stream'."}}
+```
+
+`curl -F file=@clip.mp4` sends `application/octet-stream`, and so do several browsers for less
+common containers. The header is a hint; **ffprobe is the authority**, and it runs a moment later
+anyway. `validate_upload` now rejects only content types that positively claim to be something
+else, and passes the generic binary types through to ffprobe. A junk file uploaded as
+`application/octet-stream` is still rejected 415 — by ffprobe, which is the check that means
+something.
+
+Worth noting how this was found: 98 tests passed first, because every test sent
+`content_type="video/mp4"` like a browser would. Running the acceptance command from the plan
+verbatim is what caught it.
+
+### `queue_position` counts the running job
+
+Originally it was the index in the pending list, so a job submitted while another was mid-analysis
+reported `0`. Technically "next to run"; reads to a waiting user as "starting now". It now means
+*how many jobs must finish before this one starts* — the running job counts, so that case reports
+1, and a terminal job reports `null`.
+
+### Design notes
+
+- **The queue is the concurrency control.** One `asyncio.Queue`, one worker task. Not a
+  placeholder for a pool — MLX is single-inference-only on 24 GB (hard rule 4), and without the
+  queue the engine's own lock would just make requests block invisibly inside the executor.
+- **`analyze()` runs via `asyncio.to_thread`.** It is blocking MLX work; on the event loop it
+  would stall polling for the whole 30–120 s and make the progress bar a lie.
+- **The worker cannot die.** A crash outside the analysis is caught, logged and marked
+  `failed` — otherwise the worker task ends and every later upload sits in `queued` forever.
+  `test_one_failed_job_does_not_wedge_the_queue` covers it.
+- **Uploads stream to disk with the size limit enforced per chunk**, so a 4 GB POST cannot decide
+  how much memory this process uses.
+- **`store.save` writes to `.tmp` then renames**, so a reader never sees a half-written file.
+- **`backend.engine` is imported inside `lifespan`**, not at module scope. Importing
+  `backend.main` therefore does not import `mlx_vlm`, and `tests/test_api.py` runs the whole
+  route surface against a stub in milliseconds — 22 tests, no model.
+
+`tests/test_api.py` mirrors `engine.Result` as a local `StubResult` rather than importing it (that
+import would pull in mlx_vlm). `test_engine_contract.py::test_result_fields_match_the_api_stub`
+fails if the two drift.
+
+### For M7: the progress bar will sit at zero for ~20 s
+
+Observed on `simple.mp4`: `generating` reported `progress=0.0` for the first ~20 s of a 30 s
+generation, then climbed 0.037 → 0.15 → done. The stall is prefill — ~2000 vision tokens plus a
+~3000-token prompt are processed before the first token is yielded, and `progress` is
+`generation_tokens / max_tokens`, which is honestly zero until then.
+
+The `encoding` stage does **not** cover this: it is only `prepare_inputs` (0.29 s). The expensive
+vision encoding happens inside `stream_generate`'s prefill, where there is no hook to observe it.
+
+So M7 should render `generating` with `progress == 0` as an indeterminate/busy state rather than a
+0 % bar. Do not paper over it with a timer — PLAN.md M6 is explicit that the bar is driven by real
+stages, not a fake clock.

@@ -103,3 +103,15 @@ def test_target_size_output_is_a_fixed_point_for_arbitrary_sources():
             max_pixels=n * tw * th,
         )
         assert (got_w, got_h) == (tw, th), f"{w}x{h} -> {tw}x{th} was resized to {got_w}x{got_h}"
+
+
+def test_result_fields_match_the_api_stub():
+    """`tests/test_api.py` mirrors `Result` rather than importing it, so that the API
+    tests run without mlx_vlm. This is what stops the two drifting apart.
+    """
+    from dataclasses import fields
+
+    from backend.engine import Result
+    from tests.test_api import StubResult
+
+    assert {f.name for f in fields(Result)} == {f.name for f in fields(StubResult)}
