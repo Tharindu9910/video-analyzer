@@ -340,3 +340,91 @@ cleanly — including the `$defs`/`$ref` indirection Pydantic emits for the nest
 
 This retires the main risk behind the M5 timebox. It does **not** prove the model produces *good*
 content under the grammar — that is what the unknown/empty-field fraction is for at M5.
+---
+
+## M3 — Video handling (2026-08-05)
+
+`backend/video.py` (probe / validate / normalize) and `backend/config.py` (env settings).
+`pytest -q` → **48 passed in 4.75 s**, of which 28 are M3. Neither module imports `mlx_vlm`.
+
+### Sample clip ground truth (ffprobe)
+
+| clip | source | duration | fps | codec | audio |
+|---|---|---|---|---|---|
+| `simple.mp4` | 1080×1920 **portrait** | 19.18 s | 24 | h264 | **yes** |
+| `text.mp4` | 1920×1080 | 12.77 s | 30 | h264 | no |
+| `motion.mp4` | 4096×2160 **4K** | 13.60 s | 25 | h264 | no |
+
+These are pinned in `tests/test_video.py::SAMPLE_FACTS`. Swapping a sample clip now fails the
+suite loudly instead of quietly changing what the M5/M8 regression set means.
+
+`simple.mp4` carries an **audio stream**. The model is deaf (CLAUDE.md); `normalize()` passes
+`-an` so the audio never reaches it, and the UI must not imply otherwise at M7.
+
+### Normalization results at the defaults (`target_fps=1.0`, `max_frames=24`, `max_edge=560`)
+
+| clip | frames | effective fps | output size |
+|---|---|---|---|
+| `simple.mp4` | 18 | 0.9391 | 316×560 |
+| `text.mp4` | 12 | 0.9399 | 560×316 |
+| `motion.mp4` | 12 | 0.8824 | 560×296 |
+
+Verified end to end — `load_video(normalized_path, fps=effective_fps)` returned
+`(18, 3, 560, 316)`, `(12, 3, 316, 560)` and `(12, 3, 296, 560)` respectively, at exactly the
+requested effective fps. **Zero re-sampling, zero re-scaling.**
+
+### Deviation: `normalize()` returns `NormalizedVideo`, not `Path`
+
+PLAN.md M3 specifies `normalize(...) -> Path`. It returns a small model carrying
+`path`, `n_frames`, `effective_fps`, `width`, `height`, `source` instead.
+
+`load_video` computes its own frame count as `total_frames / video_fps * fps`. The engine must
+therefore pass the *same* fps the clip was written at, or it re-samples our carefully chosen
+frames — silently, and `max_edge` stops meaning anything. That number is computed inside
+`normalize()` and cannot be reconstructed from a bare `Path` without a second ffprobe. The
+alternative was for the engine to re-probe and re-derive it, which is the same work plus a
+chance to disagree. `test_normalize_output_is_consumed_without_resampling` locks the contract in.
+
+### Frame counts are rounded down to even, floor 4
+
+`load_video` quantizes to `frame_factor=2` and rejects fewer than `min_frames=4`. `plan_sampling`
+pre-applies both, so the engine gets exactly the frame count we planned rather than a silently
+reduced one. This is why `simple.mp4` yields 18 frames from 19.18 s, not 19. FRAME_FACTOR and
+MIN_FRAMES are duplicated as constants in `video.py` — it must not import `mlx_vlm` (hard rule 1),
+so the coupling is a comment rather than an import. If mlx-vlm changes them, this is the seam.
+
+### Over-`max_frames` clips: rate is lowered, never truncated
+
+A 90 s clip at `target_fps=1.0` would be 90 frames. `plan_sampling` returns 24 frames at
+0.267 fps, so the sample still spans all 90 s. Confirmed by test: the normalized output's own
+duration is still ~90 s. Never "the first 24 frames".
+
+### ffmpeg gotcha: sub-1 fps output needs an explicit `-r`
+
+Writing a 1.04 fps stream to mp4 with only `-vf fps=...` fails:
+
+```
+Error submitting a packet to the muxer: Not yet implemented in FFmpeg, patches welcome
+[out#0/mp4] Error muxing a packet
+```
+
+The muxer cannot handle the fractional timebase the filter produces. Passing the same rate again
+as an output option (`-r {effective_fps}`) fixes it. Since every clip longer than `max_frames`
+seconds normalizes to *below* 1 fps, this would have broken exactly the long clips the cap exists
+to handle. Not obvious from the error text.
+
+### Additions beyond the plan's literal spec
+
+- **Rotation handling.** `probe()` reads the display-matrix rotation from `side_data_list` (or the
+  legacy `rotate` tag) and transposes width/height for ±90. ffmpeg autorotates on decode, so
+  scaling off the coded dimensions would come out sideways and mis-sized on phone footage. None of
+  the three samples are rotated, so this is untested against a real rotated clip — flagging it.
+- **`too_short` rejection.** Below 4 frames `load_video` raises from inside the engine. Caught at
+  upload time instead, where the message can say something useful.
+- **Timeouts** on both ffprobe (30 s) and ffmpeg (180 s). A hung ffmpeg must fail, not wedge the
+  M6 queue.
+- **`VideoError` carries `code` + `http_status`**, so M6 maps errors without re-deriving the
+  reason. 413 too_long/too_large, 415 wrong_type/unreadable/too_short, 422 normalize_failed.
+- **`require_ffmpeg()`** for the M6 lifespan check and `/health`, per CLAUDE.md.
+- CRF 18 for the intermediate. It is fed straight to a 4-bit model that already loses fine detail;
+  no reason to add compression artifacts on top of quantization loss.
