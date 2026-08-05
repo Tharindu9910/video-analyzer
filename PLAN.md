@@ -200,7 +200,7 @@ deliberately malformed example raises `ValidationError`.
   Return duration, fps, width, height, codec.
 - Reject at upload time: duration > `MAX_DURATION_S` (default 60), file > 200 MB,
   non-`video/*` content type, unreadable by ffprobe.
-- `normalize(path, target_fps, max_frames, max_edge) -> Path`:
+- `normalize(path, *, target_fps, max_frames, max_edge) -> NormalizedVideo`:
   - transcode with ffmpeg to a temp `.mp4`; caller cleans up
   - sample at `target_fps` (default 1.0)
   - if that yields more than `max_frames` (default 24), spread the sample **evenly across the
@@ -208,6 +208,16 @@ deliberately malformed example raises `ValidationError`.
   - scale longest edge to `max_edge` (default 560), preserve aspect ratio
   - the engine additionally sets `processor.video_processor.max_pixels = max_edge**2` as a
     belt-and-braces clamp, since `load_video()` does no resizing of its own
+
+  **Returns a `NormalizedVideo`, not a bare `Path`** (changed at M3 — the plan originally said
+  `-> Path`). `load_video()` recomputes its own frame count as `total_frames / video_fps * fps`,
+  so the engine must pass back the *same* fps the clip was written at or it silently re-samples
+  and `max_edge` stops meaning anything. That number is computed inside `normalize()` and cannot
+  be recovered from a path without a second ffprobe. So the model carries
+  `path, n_frames, effective_fps, width, height, source: VideoMeta`, and the engine calls
+  `load_video(nv.path, fps=nv.effective_fps)`. `plan_sampling()` pre-rounds `n_frames` to a
+  multiple of `load_video`'s `frame_factor` (2) with its `min_frames` (4) floor, so the decoder
+  returns exactly the planned count rather than a quietly reduced one. See NOTES.md M3.
 
 **M1 changed this milestone.** The original plan decoded to a directory of JPEGs and passed them
 as an ordered image list. M1 established that the **native video path works**

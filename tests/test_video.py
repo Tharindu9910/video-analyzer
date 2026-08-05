@@ -225,6 +225,85 @@ def test_normalize_output_is_consumed_without_resampling():
         result.path.unlink(missing_ok=True)
 
 
+# --- Rotation -----------------------------------------------------------------
+#
+# The path every phone upload takes. None of the three sample clips carry rotation
+# metadata, so the fixture is built by remuxing `simple.mp4` with a display matrix.
+# Generated rather than committed: it would be a 9.6 MB near-duplicate of simple.mp4
+# differing in one metadata field, and building it here keeps the two in sync.
+#
+# Note `-metadata:s:v rotate=90` is a no-op on ffmpeg 8 — the legacy tag was dropped
+# in favour of display-matrix side data, which is what `-display_rotation` writes.
+
+
+@pytest.fixture(scope="module")
+def rotated_clip(tmp_path_factory):
+    if not ffmpeg_available():
+        pytest.skip("ffmpeg not installed")
+    out = tmp_path_factory.mktemp("rotated") / "rotated.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-display_rotation", "90",
+            "-i", str(SAMPLES / "simple.mp4"),
+            "-c", "copy",
+            str(out),
+        ],
+        check=True,
+        timeout=120,
+    )
+    return out
+
+
+@needs_ffmpeg
+def test_probe_reports_display_dimensions_for_a_rotated_clip(rotated_clip):
+    """A +/-90 display matrix means coded dimensions are transposed vs. what plays.
+
+    ffmpeg autorotates on decode, so scaling off the coded dimensions would produce
+    a sideways, wrongly-sized clip.
+    """
+    meta = probe(rotated_clip)
+    assert meta.rotation == 90
+    # simple.mp4 is coded 1080x1920; rotated 90 it displays as 1920x1080.
+    assert (meta.width, meta.height) == (1920, 1080)
+
+
+@needs_ffmpeg
+def test_normalize_rotated_clip_comes_out_upright(rotated_clip):
+    """The pixels, not just the dimensions — a squashed frame passes a shape check."""
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+
+    upright = normalize(SAMPLES / "simple.mp4", target_fps=1.0, max_frames=24, max_edge=560)
+    rotated = normalize(rotated_clip, target_fps=1.0, max_frames=24, max_edge=560)
+    try:
+        # Landscape out, aspect preserved -- not the portrait 316x560 of the source.
+        assert (rotated.width, rotated.height) == (560, 316)
+        # And no residual rotation for the engine's decoder to re-apply.
+        assert probe(rotated.path).rotation == 0
+
+        def first_frame(p):
+            cap = cv2.VideoCapture(str(p))
+            try:
+                ok, frame = cap.read()
+                assert ok, f"could not read a frame from {p}"
+                return frame
+            finally:
+                cap.release()
+
+        a, b = first_frame(upright.path), first_frame(rotated.path)
+        turned = cv2.rotate(a, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        turned = cv2.resize(turned, (b.shape[1], b.shape[0]))
+        diff = float(np.abs(turned.astype(int) - b.astype(int)).mean())
+
+        # Identical up to codec noise. An un-rotated (squashed) frame scores ~54 here,
+        # a frame turned the wrong way ~77, so the margin is not subtle.
+        assert diff < 5.0, f"rotated output is not the upright clip turned 90deg (diff {diff:.1f})"
+    finally:
+        upright.path.unlink(missing_ok=True)
+        rotated.path.unlink(missing_ok=True)
+
+
 @needs_ffmpeg
 def test_normalize_respects_max_edge():
     result = normalize(SAMPLES / "motion.mp4", target_fps=1.0, max_frames=24, max_edge=448)

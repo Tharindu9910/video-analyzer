@@ -417,8 +417,8 @@ to handle. Not obvious from the error text.
 
 - **Rotation handling.** `probe()` reads the display-matrix rotation from `side_data_list` (or the
   legacy `rotate` tag) and transposes width/height for ±90. ffmpeg autorotates on decode, so
-  scaling off the coded dimensions would come out sideways and mis-sized on phone footage. None of
-  the three samples are rotated, so this is untested against a real rotated clip — flagging it.
+  scaling off the coded dimensions would come out sideways and mis-sized on phone footage.
+  **Now verified** — see below.
 - **`too_short` rejection.** Below 4 frames `load_video` raises from inside the engine. Caught at
   upload time instead, where the message can say something useful.
 - **Timeouts** on both ffprobe (30 s) and ffmpeg (180 s). A hung ffmpeg must fail, not wedge the
@@ -428,3 +428,37 @@ to handle. Not obvious from the error text.
 - **`require_ffmpeg()`** for the M6 lifespan check and `/health`, per CLAUDE.md.
 - CRF 18 for the intermediate. It is fed straight to a 4-bit model that already loses fine detail;
   no reason to add compression artifacts on top of quantization loss.
+
+### Rotation: verified (2026-08-05, before M4)
+
+`-metadata:s:v rotate=90` is a **no-op on ffmpeg 8.1.2**. The legacy `rotate` tag was dropped in
+favour of display-matrix side data; the remux succeeds, ffprobe reports no rotation at all, and
+you get a fixture that silently tests nothing. Use **`-display_rotation 90` as an *input* option**:
+
+```bash
+ffmpeg -y -display_rotation 90 -i samples/simple.mp4 -c copy rotated.mp4
+```
+
+Result on a 1080×1920 portrait clip remuxed to rotation 90:
+
+| stage | outcome |
+| --- | --- |
+| `probe()` | 1920×1080, `rotation=90` — display dims, coded dims transposed |
+| `normalize()` | 18 frames, **560×316** landscape (not the source's portrait 316×560) |
+| re-probe of output | 560×316, `rotation=0` — no residual for the decoder to re-apply |
+
+Dimensions alone don't prove this: a squashed frame has the right shape too. Compared pixels
+against `simple.mp4` normalized the same way — first frame, mean abs difference:
+
+| candidate | diff |
+| --- | --- |
+| upright turned 90° CCW | **0.48** (codec noise) |
+| upright turned 90° CW | 77.22 |
+| upright not turned, just resized | 54.41 |
+
+So the rotated clip normalizes to exactly the upright clip turned 90°, aspect preserved. The
+margin is wide enough that the test threshold (5.0) is not delicate.
+
+The fixture is **generated in a module-scoped pytest fixture, not committed**: it is a 9.6 MB
+near-duplicate of `simple.mp4` differing in one metadata field, and generating it keeps the two
+from drifting apart. `tests/test_video.py::test_normalize_rotated_clip_comes_out_upright`.
