@@ -21,20 +21,14 @@ import mlx.core as mx
 from mlx_vlm import load, stream_generate
 from mlx_vlm.generate.dispatch import should_add_special_tokens
 from mlx_vlm.prompt_utils import apply_chat_template
+from mlx_vlm.structured import build_json_schema_logits_processor
 from mlx_vlm.utils import load_video, prepare_inputs
 
+from backend import prompts
 from backend import video as videolib
 from backend.schema import VideoAnalysis
 
 log = logging.getLogger(__name__)
-
-# M5 replaces this with `backend/prompts.py` (constrained decoding + the real
-# schema-bearing prompt). M4 only needs something that produces plausible text.
-PROMPT_VERSION = "m4-placeholder"
-QUESTION = (
-    "Describe this video in detail: the setting, the people, what they are doing, "
-    "any visible text, the weather, and how the camera moves."
-)
 
 STAGES = ("sampling", "encoding", "generating", "parsing")
 
@@ -61,10 +55,19 @@ class Result:
     finish_reason: str | None
     peak_memory_gb: float
     timings: dict[str, float] = field(default_factory=dict)
+    # The M5 signal: which scored fields came back "unknown"/empty. A grammar
+    # guarantees structure, not sense, so parse success alone proves nothing.
+    unknown_field_names: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         return self.parsed is not None
+
+    @property
+    def unknown_fraction(self) -> float | None:
+        if self.parsed is None:
+            return None
+        return len(self.unknown_field_names) / len(prompts.scored_fields())
 
 
 def _noop(stage: str, fraction: float) -> None:
@@ -80,6 +83,8 @@ class Engine:
         self.model: Any | None = None
         self.processor: Any | None = None
         self.config: dict[str, Any] | None = None
+        # Compiled once at load; llguidance rebuilds its state per generation.
+        self._logits_processor: Any | None = None
         # CLAUDE.md hard rule 4 — concurrent MLX generation on 24 GB thrashes.
         self._lock = threading.Lock()
 
@@ -113,6 +118,18 @@ class Engine:
             vp.patch_size,
             vp.merge_size,
             vp.temporal_patch_size,
+        )
+
+        # Compile the grammar at startup, not per request — and so a schema change
+        # that llguidance cannot express fails here rather than mid-analysis. The
+        # processor is stateful; `analyze()` clones it per generation.
+        t0 = time.perf_counter()
+        self._logits_processor = build_json_schema_logits_processor(
+            self.processor.tokenizer, prompts.json_schema()
+        )
+        log.info(
+            "json grammar compiled in %.2fs (prompt %s)",
+            time.perf_counter() - t0, prompts.PROMPT_VERSION,
         )
 
         factor = vp.patch_size * vp.merge_size
@@ -163,17 +180,27 @@ class Engine:
         progress("encoding", 0.0)
         t0 = time.perf_counter()
 
+        # A single user turn carrying the instructions — NOT a [system, user] role
+        # list. There is no `skip_video_token`, so every message in a list gets its
+        # own `<|video_pad|>` and the processor then indexes past the end of
+        # `video_grid_thw`. `prompts.INSTRUCTIONS` is prepended to the user turn
+        # instead. There is also no `system=` parameter; it would vanish into
+        # **kwargs exactly like `num_videos` does (NOTES.md M1 Q2).
         prompt = apply_chat_template(
-            self.processor, self.config, QUESTION,
+            self.processor, self.config, prompts.build_question(),
             video=[str(nv.path)], fps=nv.effective_fps,
         )
         # NOTES.md M1: `num_videos=1` is swallowed by **kwargs and emits no vision
         # tokens at all, producing fluent text that never saw the video. This assert
         # makes that class of bug impossible to ship. Do not remove (CLAUDE.md).
-        if "<|video_pad|>" not in prompt:
+        pads = prompt.count("<|video_pad|>")
+        if pads != 1:
             raise EngineError(
-                "Prompt contains no <|video_pad|> — the model would not see the video. "
-                "apply_chat_template must be called with video=[path]."
+                f"Prompt has {pads} <|video_pad|> tokens, expected exactly 1. "
+                "Zero means the model would never see the video (call "
+                "apply_chat_template with video=[path], never num_videos=); more than "
+                "one means a multi-message prompt duplicated it and the processor will "
+                "index past the end of video_grid_thw."
             )
 
         inputs, grid = self._prepare(prompt, nv)
@@ -203,6 +230,12 @@ class Engine:
             self.model, self.processor, prompt,
             max_tokens=s.max_tokens,
             temperature=s.temperature,
+            # `clone()`, not the shared instance: LLGuidanceLogitsProcessor carries
+            # per-generation matcher state, and a spent matcher silently stops
+            # constraining. Reusing one across two analyses made the second emit
+            # llguidance's own grammar spec instead of an analysis. The clone shares
+            # the compiled grammar and tokenizer, so it costs nothing.
+            logits_processors=[self._logits_processor.clone()],
             **inputs,
         ):
             chunks.append(res.text)
@@ -236,7 +269,8 @@ class Engine:
             raw_text=raw_text,
             parsed=parsed,
             parse_error=parse_error,
-            prompt_version=PROMPT_VERSION,
+            unknown_field_names=prompts.unknown_fields(parsed) if parsed else [],
+            prompt_version=prompts.PROMPT_VERSION,
             n_frames=nv.n_frames,
             frame_size=(nv.width, nv.height),
             vision_tokens=vision_tokens,

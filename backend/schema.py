@@ -7,14 +7,26 @@ so they cannot drift from what we actually validate against.
 Imports nothing from the engine. Must stay testable with `mlx_vlm` absent.
 """
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 # Bump whenever the shape below changes in a way that makes older stored results
 # non-comparable. Written into every file in data/results/ so a folder of results
 # from different iterations stays interpretable.
-SCHEMA_VERSION = 1
+# 2: added length bounds to every list and free-text field (M5).
+SCHEMA_VERSION = 2
+
+# Length bounds exist to stop degenerate repetition, not because these limits are
+# meaningful in themselves. At temperature 0 the model can fall into a loop and
+# emit the same phrase until it runs out of tokens — observed on `text.mp4`, which
+# tried to transcribe a whole framed poem off a 560 px frame and produced 1200
+# tokens of "O'er the rockers red glare" before dying mid-string. Prompt wording
+# did not stop it; it just moved the loop from inside one string to the array
+# around it. These bounds become `maxLength`/`maxItems` in the JSON schema, which
+# llguidance enforces during decoding, so the loop cannot start. See NOTES.md M5.
+ShortText = Annotated[str, StringConstraints(max_length=200)]
+Sentence = Annotated[str, StringConstraints(max_length=400)]
 
 
 # Allowed-value sets are named so the prompt, the grammar and the UI all quote the
@@ -31,15 +43,15 @@ CameraMovement = Literal[
 class Person(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    description: str  # "adult, medium build, short dark hair"
-    clothing: list[str] = Field(default_factory=list)  # ["red jacket", "jeans"]
-    activity: str
+    description: ShortText  # "adult, medium build, short dark hair"
+    clothing: list[ShortText] = Field(default_factory=list, max_length=10)
+    activity: ShortText
 
 
 class Detection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    label: str
+    label: ShortText
     count: int | None = Field(default=None, ge=0)
 
 
@@ -68,16 +80,19 @@ class VideoAnalysis(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    summary: str  # 2-4 sentences, human readable
-    location: str  # "indoor kitchen", "urban street"
+    summary: Annotated[str, StringConstraints(max_length=1000)]  # 2-4 sentences
+    location: ShortText  # "indoor kitchen", "urban street"
     location_type: LocationType
-    environment: str
-    mood: str
-    actions: list[str] = Field(default_factory=list)  # observed events, chronological
-    people: list[Person] = Field(default_factory=list)
-    people_count: int = Field(ge=0)
+    environment: Sentence
+    mood: ShortText
+    # observed events, chronological
+    actions: list[Sentence] = Field(default_factory=list, max_length=15)
+    people: list[Person] = Field(default_factory=list, max_length=25)
+    people_count: int = Field(ge=0, le=1000)
     weather: Weather
     camera_movement: CameraMovement
-    objects: list[Detection] = Field(default_factory=list)
-    ocr: list[str] = Field(default_factory=list)  # on-screen / in-frame text only
+    objects: list[Detection] = Field(default_factory=list, max_length=30)
+    # on-screen / in-frame text only. Short fragments — signs, captions, labels —
+    # never a transcription of a long passage.
+    ocr: list[ShortText] = Field(default_factory=list, max_length=15)
     confidence: Confidence

@@ -314,6 +314,10 @@ anticipatory abstraction the scope lock rules out.
 **Done when:** all three sample clips parse first-try on 3 consecutive runs, and the
 unknown/empty-field fraction is low enough to show the model is actually answering.
 
+**Outcome: constrained decoding adopted; the fallback path was never built.** 9/9 parsed first
+try, mean unknown fraction 11 %. The 11 % is entirely `text.mp4`'s location fields — see NOTES.md
+M5, and M8 if it turns out to matter.
+
 ---
 
 ## M6 — FastAPI backend

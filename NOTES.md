@@ -554,3 +554,101 @@ survives 4-bit at 560 px — worth remembering when tuning `max_edge` in M8.
 
 Parsing fails on all three, as expected: `PROMPT_VERSION = "m4-placeholder"` asks for prose.
 M5 replaces it with the schema-constrained prompt.
+
+---
+
+## M5 — Prompting and constrained decoding (2026-08-05)
+
+**Constrained decoding was adopted. The fallback path in PLAN.md M5 (fence-stripping,
+balanced-brace extraction, one repair call, `status="partial"`) was never built.** Well inside the
+one-session timebox — most of the session went on prompt content, not on the grammar, which worked
+first try as M1 predicted.
+
+### Acceptance
+
+3 clips × 3 consecutive runs, `PROMPT_VERSION = "m5-constrained-5"`, `SCHEMA_VERSION = 2`:
+
+| clip | parsed | unknown | gen tokens | generate |
+| --- | --- | --- | --- | --- |
+| `simple.mp4` ×3 | yes | **0/9** | 221 | 30.6 / 37.0 / 40.1 s |
+| `text.mp4` ×3 | yes | 3/9 | 364 | 32.4 / 42.5 / 41.5 s |
+| `motion.mp4` ×3 | yes | **0/9** | 293 | 30.7 / 41.3 / 37.7 s |
+
+**9/9 parsed first try. Mean unknown/empty fraction 11 %.** Token counts are identical across
+runs — temperature 0 with a fixed grammar is deterministic, so a change in output is a real signal.
+
+Generation time drifts up ~30 % over nine consecutive runs (30 s → 40 s). That is the fanless M4
+throttling exactly as CLAUDE.md warns. Benchmark on a cold machine or the numbers lie.
+
+### Three bugs, in the order they bit
+
+**1. A separate system turn duplicates the vision token.** Sending
+`[{"role":"system",...},{"role":"user",...}]` put a `<|video_pad|>` on *both* messages, and the
+processor then indexed past the end of `video_grid_thw`:
+
+```
+IndexError: index 1 is out of bounds for axis 0 with size 1
+```
+
+`get_message_json` has `skip_image_token` and `skip_audio_token` but **no `skip_video_token`**, so
+non-target messages keep their video pad. Same family as the `num_videos` trap in M1 Q2 — the
+video path keeps being the one nobody wired up. Fixed by folding the instructions into the single
+user turn. `engine.py` now asserts the pad count is **exactly 1**, not merely present; the old
+`in` check would have passed this happily.
+
+**2. The logits processor is stateful and must not be reused.** One
+`LLGuidanceLogitsProcessor` shared across analyses left a spent matcher on the second call, and
+`text.mp4` came back as llguidance's *own serialized grammar spec* instead of an analysis — 1200
+tokens of `{"grammars":[{"name":"json_schema",...`. The class provides `clone()` and `reset()` for
+exactly this. `analyze()` now passes `self._logits_processor.clone()`; the clone shares the
+compiled grammar and tokenizer, so it costs nothing and the grammar is still compiled once at
+startup.
+
+Worth noting how this failed: the *first* clip of every run was always fine. A single-clip smoke
+test would never have caught it.
+
+**3. Repetition loops are stopped by the schema, not by the prompt.** `text.mp4` tried to
+transcribe a whole framed poem off a 560 px frame, degenerated, and burned all 1200 tokens:
+
+```
+"...O'er the rockers red glare O'er the rockers red glare O'er the rockers red glare..."
+```
+
+Telling the prompt "at most about eight words per entry" only moved the loop from *inside one
+string* to *the array around it* — same 1200 tokens, now as 60 short entries. What fixed it was
+adding `max_length` to the lists and free-text fields in `schema.py`, which Pydantic emits as
+`maxItems`/`maxLength` and llguidance enforces during decoding. The loop becomes structurally
+impossible. 1200 tokens → 364, and it parses.
+
+This is the argument for constrained decoding restated: the grammar is a place to put invariants,
+not just a JSON-shape guarantee. `SCHEMA_VERSION` 1 → 2.
+
+### Prompt ordering: recency did not help
+
+Field guidance sits **before** the schema and example. Moving it after them — on the theory that
+~2000 tokens of schema dilute it — measurably made things worse (`text.mp4` also emptied
+`actions`). Reverted. A short imperative appended at the very end is worth keeping; the long block
+is not.
+
+### Known weakness: `text.mp4` location fields
+
+`location`, `location_type` and `environment` come back `"unknown"` on all three runs. This is the
+entire 11 %. The model is not confused — its own summary says *"suggesting an indoor setting"* in
+the same response where `location_type` is `"unknown"`. Four prompt revisions, including an
+explicit "every shot happens somewhere, these must never be unknown" at the tail, did not move it.
+
+Stopped there deliberately: the other two clips are at 0/9, and further tuning would be fitting
+the prompt to one clip rather than improving it. Logged for M8. If it matters, the lever to try is
+resolution (`max_edge`), since the clip is an abstract close-up on a plain blue backdrop and
+detail is what is missing.
+
+### Content quality
+
+Grounded on all three, and the constrained output is not obviously worse than M4's free prose:
+`motion.mp4` gets *"children in green uniforms pulling a large net through tall grass"* with a
+red-haired girl inspecting it; `text.mp4` reads the anthem text and the cursive "America";
+`simple.mp4` gets the reindeer costume, the wooden floor and the child leaving frame.
+
+`people_count` on `motion.mp4` reads 4 against a visibly larger group — consistent with the
+`temporal_patch_size=2` caveat in CLAUDE.md, and a high-motion clip is exactly where that bites.
+Not chased at M5.
