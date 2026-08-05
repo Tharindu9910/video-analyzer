@@ -57,7 +57,13 @@ vanilla HTML/CSS/JS frontend. Single user, localhost only, no auth, no cloud cal
   You get fluent text that never saw the video. **Always pass `video=[path]`.** `engine.py`
   asserts `"<|video_pad|>" in prompt` before generating; keep that assert.
 - `load_video()` does **not** resize. A 4K clip sails under the default 12.8 M `max_pixels` cap
-  and produces ~67 k vision tokens. Always set `processor.video_processor.max_pixels`.
+  and produces ~67 k vision tokens. Always set `processor.video_processor.max_pixels` — but on
+  the **video** processor that is a budget across the *whole clip* (`t × h × w`), not per frame.
+  Setting it to `max_edge ** 2` is the image-processor answer and silently crushed an 18-frame
+  308×560 clip to 84×168 / 162 vision tokens. Use `n_frames × width × height`. See NOTES.md M4.
+- **Frame dimensions must be multiples of 28** (`patch_size × merge_size`), or the video
+  processor resamples every frame a second time after ffmpeg already scaled it. `video.py` snaps
+  to `SIZE_FACTOR`; `engine.py` asserts it against the live processor at load.
 - The mlx-community 4-bit conversion (mlx-vlm 0.1.11 era) **loads cleanly on 0.6.10** — 3.0 s,
   5.64 GB. No re-quantization needed.
 - Do **not** install torch/torchvision. `AutoProcessor.from_pretrained()` demands it under

@@ -205,9 +205,15 @@ deliberately malformed example raises `ValidationError`.
   - sample at `target_fps` (default 1.0)
   - if that yields more than `max_frames` (default 24), spread the sample **evenly across the
     whole duration** instead — never just take the first 24
-  - scale longest edge to `max_edge` (default 560), preserve aspect ratio
-  - the engine additionally sets `processor.video_processor.max_pixels = max_edge**2` as a
-    belt-and-braces clamp, since `load_video()` does no resizing of its own
+  - scale longest edge to `max_edge` (default 560), preserve aspect ratio, and snap both edges
+    to a multiple of 28 (`patch_size * merge_size`) so the video processor's own resize is a
+    no-op instead of a second bilinear pass
+  - the engine additionally sets `processor.video_processor.max_pixels`, since `load_video()`
+    does no resizing of its own. **Corrected at M4: the value is `n_frames * width * height`,
+    NOT `max_edge ** 2` as this plan originally said.** On the *video* processor `max_pixels`
+    budgets `t * h * w` across the whole clip, not one frame, so `max_edge ** 2` divides one
+    frame's pixels among all of them — measured, it crushed an 18-frame 308×560 clip to
+    84×168 and 162 vision tokens. See NOTES.md M4.
 
   **Returns a `NormalizedVideo`, not a bare `Path`** (changed at M3 — the plan originally said
   `-> Path`). `load_video()` recomputes its own frame count as `total_frames / video_fps * fps`,

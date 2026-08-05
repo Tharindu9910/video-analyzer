@@ -30,6 +30,16 @@ from pydantic import BaseModel
 FRAME_FACTOR = 2
 MIN_FRAMES = 4
 
+# --- Constant mirroring the Qwen2.5-VL video processor ------------------------
+# Its `_smart_resize_video` rounds both edges to a multiple of
+# `patch_size * merge_size` = 14 * 2 = 28 before patching, and raises outright if
+# either edge is below that. Scaling to a multiple of 28 here means ffmpeg does the
+# resize once, with a good filter, and the processor's own resize is a no-op — any
+# multiple of 28 is a fixed point of its rounding. Otherwise every frame gets
+# resampled a second time, bilinearly, after ffmpeg already did the work.
+# engine.py asserts this against the live processor at load time.
+SIZE_FACTOR = 28
+
 # ffmpeg/ffprobe wall-clock ceilings. A hung ffmpeg must fail, not wedge the queue.
 PROBE_TIMEOUT_S = 30
 NORMALIZE_TIMEOUT_S = 180
@@ -240,13 +250,23 @@ def plan_sampling(duration_s: float, target_fps: float, max_frames: int) -> tupl
 
 
 def target_size(width: int, height: int, max_edge: int) -> tuple[int, int]:
-    """Scale the longest edge to `max_edge`, preserving aspect. Never upscales.
+    """Scale the longest edge to about `max_edge`, preserving aspect as far as the
+    grid allows. Never upscales the long edge.
 
-    Both edges are rounded to even numbers — yuv420p chroma subsampling requires it.
+    Both edges are rounded to a multiple of SIZE_FACTOR, which is what the video
+    processor would do anyway — doing it here means it happens once, in ffmpeg,
+    instead of again in a second bilinear pass. 28 is even, so yuv420p is satisfied
+    as a side effect.
+
+    Quantizing to 28 can nudge the short edge by up to half a patch block, so a
+    320x240 clip becomes 308x252 rather than 320x240. That distortion is inherent to
+    the model's patch grid, not something this function introduces: pass 320x240
+    through untouched and the processor produces the same 308x252, just with a worse
+    resampling filter.
     """
     scale = min(1.0, max_edge / max(width, height))
-    w = max(FRAME_FACTOR, round(width * scale / 2) * 2)
-    h = max(FRAME_FACTOR, round(height * scale / 2) * 2)
+    w = max(SIZE_FACTOR, round(width * scale / SIZE_FACTOR) * SIZE_FACTOR)
+    h = max(SIZE_FACTOR, round(height * scale / SIZE_FACTOR) * SIZE_FACTOR)
     return w, h
 
 

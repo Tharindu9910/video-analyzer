@@ -160,7 +160,7 @@ load_video(fps=1.0) -> array (12, 3, 2160, 4096) sampled_fps=0.882
 frames=12 4096x2160 -> ~11242 tokens/frame -> ~67452 total vision tokens
 ```
 
-~67 k vision tokens for a 13.6 s clip. Setting `max_pixels = max_edge**2` fixes it — measured
+~67 k vision tokens for a 13.6 s clip. Setting `max_pixels` fixes it — measured
 below. `GenerateKwargs` also exposes `resize_shape: tuple[int,int]`, but `max_pixels` preserves
 aspect ratio, so prefer it.
 
@@ -245,7 +245,7 @@ Memory is nowhere near the 24 GB ceiling — CLAUDE.md is right that latency, no
 ## Decisions taken after M1 (2026-08-05, user sign-off)
 
 **1. M3 uses the native video path.** ffmpeg normalizes to a temp `.mp4` at `target_fps` /
-`max_edge`; the engine passes `video=[path]` and clamps `max_pixels = max_edge**2`. Rejected the
+`max_edge`; the engine passes `video=[path]` and clamps `max_pixels`. Rejected the
 plan's JPEG-stills route — mlx-vlm's own source treats frames-as-images as a *fallback* for
 processors that can't do video, and it costs the `<|video_pad|>` tokens and mRoPE temporal
 encoding. PLAN.md M3 updated.
@@ -462,3 +462,95 @@ margin is wide enough that the test threshold (5.0) is not delicate.
 The fixture is **generated in a module-scoped pytest fixture, not committed**: it is a 9.6 MB
 near-duplicate of `simple.mp4` differing in one metadata field, and generating it keeps the two
 from drifting apart. `tests/test_video.py::test_normalize_rotated_clip_comes_out_upright`.
+
+---
+
+## M4 — Engine wrapper (2026-08-05)
+
+`backend/engine.py` is the only `mlx_vlm` importer. `scripts/smoke_test.py` is the debug loop.
+
+### PLAN.md and CLAUDE.md were wrong about `max_pixels` — corrected
+
+**On the video processor, `max_pixels` is a budget across the whole clip, not one frame.**
+`_smart_resize_video` compares `t_bar * h_bar * w_bar` against it. So `max_edge ** 2` — the figure
+in PLAN.md M3, and correct for the *image* processor — hands one frame's worth of pixels to all
+`n` frames at once. Measured on `simple.mp4` with `max_pixels = 560**2 = 313600`:
+
+| | frames × size | grid (t,h,w) | vision tokens |
+| --- | --- | --- | --- |
+| `max_pixels = max_edge**2` | 18 × **84×168** | (9, 12, 6) | **162** |
+| `max_pixels = n*w*h` | 18 × **308×560** | (9, 40, 22) | **1980** |
+
+A 12× loss of resolution, silently, on every clip — and it gets *worse* the more frames you
+sample, which is exactly backwards. All three samples were affected (`text.mp4` and `motion.mp4`
+both fell to 196×112).
+
+The engine now sets `max_pixels = nv.n_frames * nv.width * nv.height`, derived from the clip
+rather than from `max_edge`. That is immune to rounding in `target_size()`, makes the processor's
+resize a provable no-op, and still clamps anything that arrives oversized. `_prepare()` asserts
+the returned `video_grid_thw` matches the normalized dimensions and raises if not, so a silent
+rescale cannot recur.
+
+### The third rescale stage is real — `target_size` now snaps to 28
+
+Even with the budget fixed, `_smart_resize_video` rounds both edges to
+`patch_size * merge_size = 28`. The old even-number rounding put us off that grid (316 → 308,
+296 → 308), so every frame was resampled a second time, bilinearly, after ffmpeg had already
+scaled it. `video.SIZE_FACTOR = 28` fixes this; any multiple of 28 is a fixed point of the
+processor's rounding, so ffmpeg does the resize once with a better filter.
+
+Cost: snapping can nudge the short edge by up to half a patch block (320×240 → 308×252). That
+distortion is inherent to the patch grid, not introduced by us — pass 320×240 through untouched
+and the processor produces the same 308×252 anyway.
+
+Normalized geometry changed as a result: **308×560 / 560×308 / 560×308**, was 316×560 / 560×316 /
+560×296.
+
+### Library contract checks (fail at startup, not at 3 a.m.)
+
+- `_assert_contract()` reads `frame_factor` and `min_frames` from `load_video`'s **signature** —
+  they are default parameters, not module constants — and raises if they no longer match
+  `video.py`'s hardcoded copies.
+- `load()` compares `patch_size * merge_size` against `SIZE_FACTOR`.
+- `tests/test_engine_contract.py` covers both plus the resize arithmetic, without loading the
+  model, so the whole file runs in milliseconds.
+
+### Single decode, not two
+
+`stream_generate` calls `prepare_inputs` itself when handed `video=[path]`, which would mean
+decoding the clip a second time just to inspect the tensor. Instead `_prepare()` calls
+`prepare_inputs` once and passes the result back through the public `GenerateKwargs` fields
+`input_ids` / `pixel_values` / `mask`; `dispatch.py` skips its own call when `input_ids` is set.
+The remaining keys (`pixel_values_videos`, `video_grid_thw`) ride along as kwargs, mirroring what
+`dispatch.py` does with them.
+
+Also note `prepare_inputs` does `fps_hint = kwargs.pop("fps", 2.0)` — **`generate()` defaults to
+2.0 fps, not the value given to `apply_chat_template`.** Harmless on a normalized clip (the frame
+count is capped at `total_frames` regardless) but it must be passed explicitly or the mRoPE
+timestamps are wrong.
+
+### Timeout is cooperative, not a thread
+
+`stream_generate` yields per token, so the elapsed check sits between tokens. A worker thread with
+`join(timeout)` would hand back control while leaving the MLX call running and the lock held —
+strictly worse than not having a timeout.
+
+### Smoke test results, all three clips
+
+| clip | frames × size | vision tok | prompt tok | gen tok | generate | peak mem |
+| --- | --- | --- | --- | --- | --- | --- |
+| `simple.mp4` | 18 × 308×560 | 1980 | 2031 | 219 | 23.9 s | 7.02 GB |
+| `text.mp4` | 12 × 560×308 | 1320 | 1371 | 310 | 22.7 s | 6.69 GB |
+| `motion.mp4` | 12 × 560×308 | 1320 | 1371 | 246 | 20.6 s | 6.69 GB |
+
+Load 2.2–2.3 s, 5.64 GB resident. Sampling 0.3–1.1 s, encoding 0.2–0.3 s. Well inside the
+30–120 s envelope CLAUDE.md predicts, and ~7 GB peak against ~24 GB — memory is indeed not the
+binding constraint.
+
+Output is grounded on all three: `simple.mp4` gets the reindeer costume and wooden floor,
+`motion.mp4` the children in green setting out a tarp in a field, and `text.mp4` **reads**
+"The Star-Spangled Banner" off the framed document and the cursive "America" on the star. OCR
+survives 4-bit at 560 px — worth remembering when tuning `max_edge` in M8.
+
+Parsing fails on all three, as expected: `PROMPT_VERSION = "m4-placeholder"` asks for prose.
+M5 replaces it with the schema-constrained prompt.

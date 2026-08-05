@@ -31,9 +31,11 @@ class Settings(BaseSettings):
     # --- Sampling ---
     target_fps: float = 1.0
     max_frames: int = 24
-    # Longest edge in px. Also applied by the engine as
-    # processor.video_processor.max_pixels = max_edge**2, since load_video() does
-    # no resizing of its own. The main quality knob at 4-bit — see PLAN.md M8.
+    # Longest edge in px, snapped to a multiple of 28 by video.target_size().
+    # The engine separately sets processor.video_processor.max_pixels from the
+    # normalized clip's own dimensions (n_frames * w * h) — that setting is a
+    # whole-clip budget, so max_edge**2 is NOT the right value. See NOTES.md M4.
+    # The main quality knob at 4-bit — see PLAN.md M8.
     max_edge: int = 560
 
     # --- Generation ---

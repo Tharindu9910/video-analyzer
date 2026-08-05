@@ -12,6 +12,7 @@ import pytest
 
 from backend.video import (
     MIN_FRAMES,
+    SIZE_FACTOR,
     VideoError,
     ffmpeg_available,
     normalize,
@@ -71,10 +72,10 @@ def test_plan_sampling_spreads_a_long_clip_over_its_whole_duration():
 @pytest.mark.parametrize(
     "w, h, max_edge, expected",
     [
-        (1080, 1920, 560, (316, 560)),   # portrait: height is the long edge
-        (1920, 1080, 560, (560, 316)),
-        (4096, 2160, 560, (560, 296)),   # 4K
-        (320, 240, 560, (320, 240)),     # never upscales
+        (1080, 1920, 560, (308, 560)),   # portrait: height is the long edge
+        (1920, 1080, 560, (560, 308)),
+        (4096, 2160, 560, (560, 308)),   # 4K
+        (320, 240, 560, (308, 252)),     # long edge not upscaled; both snap to 28
         (561, 561, 560, (560, 560)),
     ],
 )
@@ -82,11 +83,34 @@ def test_target_size(w, h, max_edge, expected):
     assert target_size(w, h, max_edge) == expected
 
 
-def test_target_size_always_even():
-    """yuv420p cannot encode odd dimensions."""
-    for w, h in [(1001, 999), (333, 777), (17, 5)]:
+def test_target_size_snaps_to_the_patch_grid():
+    """Multiples of SIZE_FACTOR are fixed points of the processor's own resize.
+
+    If these drift off the grid, every frame is silently resampled a second time
+    after ffmpeg already scaled it. Cannot import mlx_vlm here to check directly
+    (CLAUDE.md rule 1) — engine.py asserts SIZE_FACTOR against the live processor.
+    """
+    for w, h in [(1001, 999), (333, 777), (17, 5), (4096, 2160), (640, 480)]:
         tw, th = target_size(w, h, 560)
+        assert tw % SIZE_FACTOR == 0 and th % SIZE_FACTOR == 0
+        # The processor raises outright below one patch block.
+        assert tw >= SIZE_FACTOR and th >= SIZE_FACTOR
+        # 28 is even, so yuv420p is satisfied for free.
         assert tw % 2 == 0 and th % 2 == 0
+
+
+def test_target_size_never_upscales_the_long_edge():
+    for w, h, max_edge in [(320, 240, 560), (100, 50, 560), (1920, 1080, 560)]:
+        tw, th = target_size(w, h, max_edge)
+        assert max(tw, th) <= max(max(w, h), max_edge)
+        assert max(tw, th) <= max_edge
+
+
+def test_target_size_keeps_aspect_within_one_patch_block():
+    """Snapping to 28 perturbs aspect; it must not mangle it."""
+    for w, h in [(1080, 1920), (1920, 1080), (4096, 2160), (640, 480)]:
+        tw, th = target_size(w, h, 560)
+        assert abs((tw / th) - (w / h)) < 0.15
 
 
 # --- Probing ------------------------------------------------------------------
@@ -180,9 +204,9 @@ def test_oversized_file_is_rejected(tmp_path):
 @pytest.mark.parametrize(
     "name, expected_n, expected_size",
     [
-        ("simple.mp4", 18, (316, 560)),  # portrait stays portrait
-        ("text.mp4", 12, (560, 316)),
-        ("motion.mp4", 12, (560, 296)),
+        ("simple.mp4", 18, (308, 560)),  # portrait stays portrait
+        ("text.mp4", 12, (560, 308)),
+        ("motion.mp4", 12, (560, 308)),
     ],
 )
 def test_normalize_sample_clips(name, expected_n, expected_size):
@@ -278,7 +302,7 @@ def test_normalize_rotated_clip_comes_out_upright(rotated_clip):
     rotated = normalize(rotated_clip, target_fps=1.0, max_frames=24, max_edge=560)
     try:
         # Landscape out, aspect preserved -- not the portrait 316x560 of the source.
-        assert (rotated.width, rotated.height) == (560, 316)
+        assert (rotated.width, rotated.height) == (560, 308)
         # And no residual rotation for the engine's decoder to re-apply.
         assert probe(rotated.path).rotation == 0
 
