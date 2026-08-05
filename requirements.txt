@@ -1,0 +1,38 @@
+# Verified working set on macOS 15 / Apple Silicon M4 / Python 3.12.13 — 2026-08-05.
+# See NOTES.md M1 for how each of these was checked.
+
+# --- Inference ---
+# NOTE: mlx-vlm 0.6.10 REQUIRES transformers>=5.14.0. The `transformers>=4.49`
+# figure in PLAN.md/CLAUDE.md is stale and would uninstall mlx-vlm's own
+# dependency. Do not downgrade transformers. See NOTES.md "Deviations".
+mlx==0.32.0
+mlx-vlm==0.6.10
+transformers==5.14.1
+
+# llguidance backs mlx_vlm.structured (JSON-schema-constrained decoding).
+# Pulled in by mlx-vlm, pinned here because we depend on it directly.
+llguidance==1.7.6
+
+# --- API ---
+fastapi==0.141.1
+uvicorn==0.52.1
+python-multipart==0.0.32
+pydantic==2.13.4
+pydantic-settings==2.14.2
+
+# --- Media / arrays (transitive via mlx-vlm, pinned because backend/video.py uses them) ---
+pillow==12.3.0
+numpy==2.5.1
+
+# --- Tests ---
+pytest==9.1.1
+httpx==0.28.1
+
+# --- Not installed, deliberately ---
+# qwen-vl-utils: NOT needed on mlx-vlm 0.6.10. It handles its own video decode
+#   via mlx_vlm.utils.load_video (OpenCV). Verified absent and unused.
+# torch / torchvision: NOT needed and must stay out. transformers 5.x only
+#   requires torch for Qwen2VLVideoProcessor, which mlx-vlm never instantiates.
+
+# --- System dependency (not pip) ---
+# ffmpeg / ffprobe — installed via `brew install ffmpeg`. Verified: ffmpeg 8.1.2.

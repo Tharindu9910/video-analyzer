@@ -1,0 +1,304 @@
+# NOTES.md — verified facts, benchmarks, deviations
+
+Everything here was **observed on this machine**, not recalled. Dated entries; re-verify after
+any dependency bump.
+
+---
+
+## M1 — Environment + API reconnaissance (2026-08-05)
+
+### Installed versions (observed)
+
+```
+mlx==0.32.0            mlx-metal==0.32.0      mlx-lm==0.31.3      mlx-audio==0.4.7
+mlx-vlm==0.6.10        transformers==5.14.1   llguidance==1.7.6
+fastapi==0.141.1       uvicorn==0.52.1        starlette==1.3.1
+pydantic==2.13.4       pydantic-settings==2.14.2
+numpy==2.5.1           pillow==12.3.0         opencv-python==5.0.0.93
+pytest==9.1.1          httpx==0.28.1
+Python 3.12.13         ffmpeg 8.1.2 (/opt/homebrew/bin/ffmpeg)
+```
+
+### Model artifact
+
+Path is **`models/Qwen2.5-VL-7B/`**, not `model/` as PLAN.md says.
+
+`config.json` confirms the expected artifact:
+- `"architectures": ["Qwen2_5_VLForConditionalGeneration"]`, `"model_type": "qwen2_5_vl"`
+- `"quantization": {"group_size": 64, "bits": 4}` ✔ 4-bit
+- `du -sh` → **5.3 GB** (plan expected 4.5–5 GB — close enough, not "materially different")
+
+`preprocessor_config.json` **already contains `"image_processor_type": "Qwen2VLImageProcessor"`**,
+so documented failure mode #1 (`Unrecognized image processor`) does not apply here.
+
+One oddity, harmless: `vision_config.skip_vision: true` is present in `config.json`. It is **not**
+honoured as a "skip vision" switch — vision demonstrably works (see the probe tests below). Left
+alone.
+
+### Q5 — Does the 0.1.11-era conversion load on 0.6.x? **Yes, cleanly.**
+
+```
+LOAD OK in 3.0s
+model: Model
+processor: Qwen2_5_VLProcessor
+peak mem: 5.64 GB
+```
+
+No re-quantization needed.
+
+### Chat template — vision handling is CORRECT, no swap needed
+
+Documented failure mode #2 does **not** apply. The model ships a `chat_template.json` (separate
+from `tokenizer_config.json`) whose Jinja explicitly handles both image and video content parts,
+emitting `<|vision_start|><|image_pad|><|vision_end|>` and `<|vision_start|><|video_pad|><|vision_end|>`.
+
+Observed, image path:
+```
+'<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe this.<|im_end|>\n<|im_start|>assistant\n'
+vision_start: True | image_pad: True
+```
+
+**The template check in PLAN.md M1 cannot be run as written.** `AutoProcessor.from_pretrained()`
+raises under transformers 5.14 without PyTorch:
+```
+ImportError: Qwen2VLVideoProcessor requires the PyTorch library but it was not found
+```
+Use `mlx_vlm.load()` instead — it resolves the sub-processors differently and needs no torch.
+**Do not install torch to work around this.**
+
+> Side note worth remembering: transformers 5.x resolves the sub-processors to
+> `Qwen3VLImageProcessor` / `Qwen3VLVideoProcessor` (not the Qwen2VL ones) for this model.
+> That mapping is why no torch is required. Preprocessing is empirically compatible — both probe
+> tests below produced accurate, grounded output — but if visual quality ever looks subtly wrong,
+> this is the first thing to suspect.
+
+### Q1 — Does this version accept video directly? **Yes, natively.**
+
+`generate()` takes a `video=` kwarg directly. No frame-list workaround needed.
+
+```
+generate(model, processor, prompt, image=None, audio=None, video=None, verbose=False, **kwargs)
+load(path_or_hf_repo, adapter_path=None, lazy=False, revision=None, strict=True, **kwargs)
+```
+
+`mlx_vlm.generate.video.processor_handles_video(processor)` → **True** for our processor
+(it declares a `videos` param *and* has a non-None `video_processor` component). That means we get
+the **native video path** with real `<|video_pad|>` tokens and mRoPE temporal positions — not
+mlx-vlm's degraded "send frames as ordered images" fallback.
+
+`mlx_vlm.video_generate` **no longer exists** in 0.6.10 (`ModuleNotFoundError`). CLAUDE.md hard
+rule #3 forbids shelling out to it; that's now moot but still correct in spirit.
+
+`qwen_vl_utils` is **not installed and not needed**. Video decoding is `mlx_vlm.utils.load_video`,
+which uses OpenCV.
+
+### Q2 — Exact call shape for visual input
+
+```python
+from mlx_vlm import load, generate
+from mlx_vlm.prompt_utils import apply_chat_template
+
+model, processor = load("./models/Qwen2.5-VL-7B")
+config = json.load(open("./models/Qwen2.5-VL-7B/config.json"))   # plain dict is fine
+
+# VIDEO — note: video=[path] is passed to BOTH calls
+prompt = apply_chat_template(processor, config, question, video=[path], fps=1.0)
+result = generate(model, processor, prompt, video=[path], max_tokens=..., temperature=0.0)
+
+# IMAGE
+prompt = apply_chat_template(processor, config, question, num_images=1)
+result = generate(model, processor, prompt, image=[path], ...)
+```
+
+**TRAP — the single most dangerous finding in M1.** `apply_chat_template(..., num_videos=1)` is
+accepted without error and **silently emits no vision tokens at all**:
+
+```
+num_videos kwarg OK: '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nDescribe this video.<|im_end|>\n<|im_start|>assistant\n'
+```
+
+No `<|vision_start|>`, no `<|video_pad|>`. `get_message_json()` has `num_images` and `num_audios`
+parameters but **no `num_videos`** — the kwarg is swallowed by `**kwargs`. This reproduces exactly
+the failure mode CLAUDE.md warns about (fluent, confident text that never saw the video), with no
+error anywhere. **Always pass `video=[path]`, never `num_videos=`.**
+
+`backend/engine.py` must assert `"<|video_pad|>" in prompt` before generating. Cheap, and it makes
+this class of bug impossible to ship.
+
+### Q3 — Structured output? **YES — available now, no server needed.**
+
+This is better than PLAN.md M8 item 3 assumed. It is a direct library call, not an
+`mlx_vlm.server` feature:
+
+```python
+from mlx_vlm.structured import build_json_schema_logits_processor
+proc = build_json_schema_logits_processor(tokenizer, schema)   # schema: str | dict
+generate(..., logits_processors=[proc])
+```
+
+`generate()` accepts `logits_processors` via `GenerateKwargs`. Backed by `llguidance==1.7.6`.
+Feeding it `VideoAnalysis.model_json_schema()` should make malformed JSON structurally impossible
+and delete the M5 repair path.
+
+**Flagged, not adopted** — per PLAN.md M1 Q3 this is a decision to surface, not to take silently.
+Recommendation in the M1 report.
+
+### Q4 — Resolution and frame-count knobs
+
+**Resolution — `processor.video_processor.max_pixels` is THE lever.** Defaults observed:
+
+```
+max_pixels = 12845056    min_pixels = 3136     fps = 2.0
+patch_size = 14          merge_size = 2        temporal_patch_size = 2    max_frames = 768
+```
+
+That default is dangerously permissive. **`load_video()` does not resize**, and 4096×2160 =
+8.8 M pixels sits *under* the 12.8 M default cap, so a 4K clip passes through at full resolution:
+
+```
+load_video(fps=1.0) -> array (12, 3, 2160, 4096) sampled_fps=0.882
+frames=12 4096x2160 -> ~11242 tokens/frame -> ~67452 total vision tokens
+```
+
+~67 k vision tokens for a 13.6 s clip. Setting `max_pixels = max_edge**2` fixes it — measured
+below. `GenerateKwargs` also exposes `resize_shape: tuple[int,int]`, but `max_pixels` preserves
+aspect ratio, so prefer it.
+
+**Frame count — `fps`**, passed to `apply_chat_template(..., fps=)` and used by `load_video`.
+Signature:
+```
+load_video(video_path, fps=2.0, nframes=None, min_frames=4, max_frames=768, frame_factor=2)
+```
+Note `fps=1.0` on a 13.6 s clip yielded **12 frames at an effective 0.882 fps**, not 13 —
+`load_video` quantizes to `frame_factor=2`. Expect the frame count to be approximate.
+
+### Proof that vision actually works — two grounded probes
+
+Both used deliberately unguessable content so that "plausible text" could not pass.
+
+**1. Still image** (red circle, blue rect, yellow triangle, 5 green squares, text `PURPLE ZEBRA 7412`):
+
+```
+1. **Circle**:   Color: Red      Quantity: 1
+2. **Rectangle**: Color: Blue     Quantity: 1
+3. **Triangle**:  Color: Yellow   Quantity: 1
+4. **Small Squares**: Color: Green Quantity: 5
+5. **Text**: "PURPLE ZEBRA7412"
+```
+Every shape, colour and count correct; OCR correct but for the dropped space. **10.9 s.**
+Encouraging for OCR at 4-bit.
+
+**2. Synthetic video** (640×480, 8 s — red ball moving left→right, static blue square bottom-left,
+static yellow triangle bottom-right, text `ORANGE FALCON 8395`):
+
+```
+1. **Text**: "ORANGE FALCON 8395" displayed at the top center.
+2. **Shapes and Colors**:
+   - Two red circles are moving horizontally from left to right.
+   - A blue square is stationary in the bottom left corner.
+   - A yellow triangle is stationary in the bottom right corner.
+3. **Movement**: ... blue square and yellow triangle remain stationary.
+```
+**41.0 s, peak 6.64 GB.** Text exact, positions exact, motion direction exact, static/moving
+correctly separated. The "two red circles" is a real artifact — `temporal_patch_size=2` packs two
+adjacent frames into one patch, so a fast-moving object reads as duplicated. Worth remembering
+when `people_count` looks inflated on high-motion clips.
+
+**3. Real 4 K sample** (`samples/9303549-uhd_4096_2160_25fps.mp4`, 4096×2160, 13.6 s, h264, 24.9 MB,
+no audio stream) with `max_pixels = 560*560 = 313600`, `fps=1.0`:
+
+Produced a coherent, detailed outdoor description (field/meadow, golden hour, person in green
+crouching in grass, group in the background, clear sky, correctly reported **no visible text**).
+
+**19.1 s, peak 5.97 GB.** Confirms the `max_pixels` clamp works and is the difference between a
+usable 19 s analysis and a ~67 k-token stall.
+
+### Benchmark summary
+
+| Run | Config | Wall clock | Peak mem |
+|---|---|---|---|
+| Model load | — | 3.0 s | 5.64 GB |
+| Still image | 800×600 | 10.9 s | — |
+| Synthetic video | 640×480, 8 s, fps=1 | 41.0 s | 6.64 GB |
+| Real 4 K clip | max_pixels=313600, fps=1 | 19.1 s | 5.97 GB |
+
+Memory is nowhere near the 24 GB ceiling — CLAUDE.md is right that latency, not memory, binds.
+
+---
+
+## Deviations from PLAN.md / CLAUDE.md (M1)
+
+| # | Plan says | Reality | Action |
+|---|---|---|---|
+| 1 | `transformers>=4.49` | mlx-vlm 0.6.10 **requires `transformers>=5.14.0`** | Pinned 5.14.1. Do not downgrade — it would uninstall mlx-vlm's own dependency. |
+| 2 | Model at `model/` | Model at `models/Qwen2.5-VL-7B/` | Use the real path via `config.py`. Model not moved. |
+| 3 | venv at `.venv/` | venv at `venv/` | Kept `venv/`. Both in `.gitignore`. |
+| 4 | `pip install qwen-vl-utils` | Not needed on 0.6.10 | Not installed. |
+| 5 | M1 template check via `AutoProcessor` | Raises without torch under transformers 5 | Verified via `mlx_vlm.load()` instead. |
+| 6 | `mlx_vlm.video_generate` exists | Removed in 0.6.10 | N/A. |
+| 7 | Structured decoding is an M8 maybe | Available now as a plain library call | Flagged for decision. |
+| 8 | 3 sample clips | 1 clip present | Blocking M5/M8 regression testing. |
+| 9 | `git log` has an M0 commit | Not a git repository | Awaiting go-ahead to `git init`. |
+
+---
+
+## Decisions taken after M1 (2026-08-05, user sign-off)
+
+**1. M3 uses the native video path.** ffmpeg normalizes to a temp `.mp4` at `target_fps` /
+`max_edge`; the engine passes `video=[path]` and clamps `max_pixels = max_edge**2`. Rejected the
+plan's JPEG-stills route — mlx-vlm's own source treats frames-as-images as a *fallback* for
+processors that can't do video, and it costs the `<|video_pad|>` tokens and mRoPE temporal
+encoding. PLAN.md M3 updated.
+
+**2. M5 uses constrained decoding. No repair retry, ever.** Building the repair path in M5 would
+mean building something we'd delete at M8. So M5 adopts
+`build_json_schema_logits_processor` directly, and **M8 item 3 is struck as done**.
+
+Three constraints on this, all from the user and all now in PLAN.md M5:
+
+- **Pydantic validation stays.** Microseconds, and it catches grammar-implementation bugs rather
+  than trusting llguidance blindly. `raw_text` is preserved on every result regardless.
+- **A grammar guarantees structure, not sense.** The model can be forced into perfect JSON while
+  emitting `"unknown"` for every scalar and `[]` for every list — valid and useless. A 100 % parse
+  rate would never reveal it, and that crude "malformed output means the prompt is confusing the
+  model" signal is exactly what we give up. Replacement diagnostic: log the **fraction of fields
+  returning `"unknown"` or empty** across the three sample clips. That number, not parse success,
+  is the M5 acceptance signal.
+- **Timeboxed to one session.** If constrained decoding isn't producing valid output against the
+  real schema by then, fall back to M5 as originally written and record the call here. **Not
+  building both paths behind a flag.**
+
+Explicitly *not* a goal: measuring how bad unconstrained 4-bit format adherence would have been.
+That number isn't a deliverable and doesn't justify a throwaway subsystem.
+
+**3. `confidence` is a fixed model, not `dict[str, float]`.** Open-ended object keys are what
+JSON-schema grammar compilers handle worst. Now three named floats — `mood`, `weather`,
+`camera_movement` — matching exactly the fields the UI surfaces. Simpler schema, tighter
+constraint, less to go wrong. PLAN.md M2 updated.
+
+**4. Staying on 4-bit weights.** OCR is a nice-to-have, not a primary requirement. The M1 probes
+were encouraging (both probe strings read correctly at moderate size). Revisit the 8-bit weights
+only if M8 shows OCR actually failing.
+
+---
+
+## M0 — Repo skeleton and sample clips (2026-08-05)
+
+Tree created per PLAN.md, with `store.py` writing flat JSON (no database — see the scope lock).
+`.gitignore` covers `venv/`, `.venv/`, `models/`, `data/`, `__pycache__/`, `*.pyc`, `.DS_Store`,
+`.pytest_cache/`.
+
+Regression clips, all ≤ 30 s, all `ffprobe`-readable:
+
+| Clip | Resolution | Duration | Size | Audio | Role |
+|---|---|---|---|---|---|
+| `simple.mp4` | 1080×1920 **(portrait)** | 19.2 s | 9.6 MB | yes | single subject/location |
+| `text.mp4` | 1920×1080 | 12.8 s | 5.2 MB | no | OCR ruler |
+| `motion.mp4` | 4096×2160 **(4 K)** | 13.6 s | 24.9 MB | no | outdoor, moving camera, people |
+
+Two useful properties fell out of this set: `simple.mp4` is **portrait**, which exercises
+aspect-ratio handling in the `max_pixels` clamp, and `motion.mp4` is **4 K**, which is the clip
+that proved the clamp is mandatory. `simple.mp4` has an audio stream — irrelevant, the model is
+deaf, and the UI must not imply otherwise.
+
+Removed an empty stray `backend/requirements.txt`; the real one lives at the repo root per PLAN.md.
