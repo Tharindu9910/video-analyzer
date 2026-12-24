@@ -43,6 +43,10 @@ class Job:
     result: Any | None = None
     result_path: Path | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    # Per-request analysis switches, passed through to the injected `analyze`. Kept
+    # apart from `extra` (which is only ever written to the result file) because the
+    # worker acts on these.
+    options: dict[str, Any] = field(default_factory=dict)
 
     @property
     def elapsed_s(self) -> float:
@@ -60,7 +64,7 @@ class JobQueue:
 
     def __init__(
         self,
-        analyze: Callable[[Path, Callable[[str, float], None]], Any],
+        analyze: Callable[[Path, Callable[[str, float], None], dict[str, Any]], Any],
         *,
         on_finish: Callable[[Job], None] | None = None,
     ) -> None:
@@ -91,16 +95,21 @@ class JobQueue:
     # --- api ------------------------------------------------------------------
 
     def submit(
-        self, filename: str, upload_path: Path, extra: dict[str, Any] | None = None
+        self,
+        filename: str,
+        upload_path: Path,
+        extra: dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Job:
-        # `extra` is passed in rather than assigned afterwards so the worker cannot
-        # observe a half-populated job.
+        # `extra` and `options` are passed in rather than assigned afterwards so the
+        # worker cannot observe a half-populated job.
         job = Job(
             id=uuid.uuid4().hex[:12],
             filename=filename,
             upload_path=upload_path,
             created_at=datetime.now(timezone.utc),
             extra=dict(extra or {}),
+            options=dict(options or {}),
         )
         self._jobs[job.id] = job
         self._pending.append(job.id)
@@ -161,7 +170,9 @@ class JobQueue:
         try:
             # `analyze` is blocking MLX work. Off the event loop, or polling stalls
             # for the whole 30-120 s and the progress bar is a lie.
-            job.result = await asyncio.to_thread(self._analyze, job.upload_path, progress)
+            job.result = await asyncio.to_thread(
+                self._analyze, job.upload_path, progress, job.options
+            )
             job.status = DONE
             job.progress = 1.0
         except Exception as exc:

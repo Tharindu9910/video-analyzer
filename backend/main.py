@@ -19,14 +19,21 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Request, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend import store
-from backend.config import Settings, get_settings
+from backend import prompts, store
+from backend.config import Settings, get_settings, resolve_caps
 from backend.jobs import FAILED, Job, JobQueue
-from backend.video import VideoError, require_ffmpeg, validate_upload
+from backend.video import (
+    DECODER_MAX_FRAMES,
+    HARD_MAX_VISION_TOKENS,
+    VideoError,
+    plan,
+    require_ffmpeg,
+    validate_upload,
+)
 
 log = logging.getLogger(__name__)
 
@@ -56,8 +63,13 @@ def create_app(engine: Any | None = None, settings: Settings | None = None) -> F
         eng.load()
         log.info("engine ready in %.1fs", time.perf_counter() - t0)
 
-        def analyze(path: Path, progress):
-            return eng.analyze(path, progress=progress)
+        def analyze(path: Path, progress, options: dict[str, Any]):
+            return eng.analyze(
+                path,
+                progress=progress,
+                all_frames=options.get("all_frames"),
+                caps=options.get("caps"),
+            )
 
         queue = JobQueue(analyze, on_finish=lambda job: _persist(job, settings))
         queue.start()
@@ -79,16 +91,36 @@ def create_app(engine: Any | None = None, settings: Settings | None = None) -> F
         return error(exc.code, exc.message, exc.http_status)
 
     @app.post("/analyze", status_code=202)
-    async def analyze(request: Request, file: UploadFile = File(...)):
+    async def analyze(
+        request: Request,
+        file: UploadFile = File(...),
+        # Opt-in per request: send every frame instead of sampling at `target_fps`.
+        # Absent means the server default (`VA_ALL_FRAMES`), so plain
+        # `curl -F file=@clip.mp4` keeps working unchanged.
+        all_frames: bool | None = Form(default=None),
+        # Same tri-state, for the M10 switch that lifts the policy caps. Absent means
+        # `VA_UNRESTRICTED`. It does not lift DECODER_MAX_FRAMES or the context
+        # window — `plan()` still refuses those, with `too_many_frames` and
+        # `over_context` respectively.
+        unrestricted: bool | None = Form(default=None),
+        # Plan the work, report what it would cost, enqueue nothing. Runs the
+        # identical validate -> plan path, so the estimate the UI confirms against
+        # and the run it starts can never disagree.
+        dry_run: bool = Form(default=False),
+    ):
         s: Settings = request.app.state.settings
         queue: JobQueue = request.app.state.queue
         if not getattr(request.app.state.engine, "loaded", False):
             return error("model_not_loaded", "The model is not loaded yet.", 503)
 
+        # Resolved once, here. Nothing below this line knows a mode exists — it all
+        # reads numbers off `caps`.
+        caps = resolve_caps(s, s.unrestricted if unrestricted is None else unrestricted)
+
         name = Path(file.filename or "upload.mp4").name
         dest = s.upload_dir / f"{int(time.time() * 1000)}-{name}"
         try:
-            written = await _save_upload(file, dest, s.max_upload_mb)
+            written = await _save_upload(file, dest, caps.max_upload_mb)
         except VideoError as exc:
             dest.unlink(missing_ok=True)
             return error(exc.code, exc.message, exc.http_status)
@@ -100,12 +132,46 @@ def create_app(engine: Any | None = None, settings: Settings | None = None) -> F
             meta = validate_upload(
                 dest,
                 content_type=file.content_type,
-                max_duration_s=s.max_duration_s,
-                max_upload_mb=s.max_upload_mb,
+                max_duration_s=caps.max_duration_s,
+                max_upload_mb=caps.max_upload_mb,
             )
         except VideoError as exc:
             dest.unlink(missing_ok=True)
             return error(exc.code, exc.message, exc.http_status)
+
+        every_frame = s.all_frames if all_frames is None else all_frames
+        # Decide the sampling here, not just in the engine: a request that cannot be
+        # executed — "every frame" of a clip with more frames than the decoder will
+        # accept — should be a rejection now, while the user is still looking at the
+        # upload, rather than a job that waits in a queue to fail. `normalize()`
+        # recomputes the identical plan; this is pure arithmetic over the probe.
+        try:
+            sampling = plan(
+                meta,
+                target_fps=s.target_fps,
+                max_frames=s.max_frames,
+                max_edge=caps.max_edge,
+                all_frames=every_frame,
+                max_vision_tokens=caps.max_vision_tokens,
+            )
+        except VideoError as exc:
+            dest.unlink(missing_ok=True)
+            return error(exc.code, exc.message, exc.http_status)
+
+        if dry_run:
+            # Everything above already happened — the upload was saved, probed and
+            # planned — so this is the real answer, not a guess. Drop the file and
+            # let the client decide whether to pay for it.
+            dest.unlink(missing_ok=True)
+            return JSONResponse(
+                {
+                    "dry_run": True,
+                    "sampling": sampling.model_dump(),
+                    "estimated_s": _estimate_s(sampling.vision_tokens, s),
+                    "confirm": sampling.vision_tokens > s.confirm_above_vision_tokens,
+                },
+                status_code=200,
+            )
 
         job = queue.submit(
             name,
@@ -117,13 +183,19 @@ def create_app(engine: Any | None = None, settings: Settings | None = None) -> F
                     "height": meta.height,
                     "fps": round(meta.fps, 3),
                     "codec": meta.codec,
-                }
+                },
+                "sampling": sampling.model_dump(),
             },
+            options={"all_frames": every_frame, "caps": caps},
         )
         return {
             "job_id": job.id,
             "status": job.status,
             "queue_position": queue.position(job.id),
+            # So the UI can say "573 frames, 63,140 vision tokens, this will take a
+            # while" before the wait rather than after it.
+            "sampling": sampling.model_dump(),
+            "estimated_s": _estimate_s(sampling.vision_tokens, s),
         }
 
     @app.get("/jobs/{job_id}")
@@ -185,6 +257,44 @@ def create_app(engine: Any | None = None, settings: Settings | None = None) -> F
             "model_path": str(s.model_path),
             "ffmpeg": _ffmpeg_ok(),
             "memory": _memory(),
+            # M7 does a client-side size check before uploading, so it needs the
+            # numbers the server would reject on. The server still enforces them —
+            # this only saves a doomed 200 MB POST.
+            "limits": {
+                "max_upload_mb": s.max_upload_mb,
+                "max_duration_s": s.max_duration_s,
+            },
+            # The frame switch renders from these: its default position, and what the
+            # sampled path costs so the UI can say what "every frame" is instead of.
+            "sampling": {
+                "target_fps": s.target_fps,
+                "max_frames": s.max_frames,
+                "all_frames": s.all_frames,
+                "max_vision_tokens": s.max_vision_tokens,
+                "max_edge": s.max_edge,
+            },
+            # Both cap sets, so the M10 switch can state what it actually changes and
+            # the client-side prechecks can use whichever set is currently selected.
+            # `hard_max_vision_tokens` is the wall neither set moves.
+            "unrestricted": {
+                "default": s.unrestricted,
+                "max_upload_mb": s.unrestricted_max_upload_mb,
+                "max_duration_s": s.unrestricted_max_duration_s,
+                "max_edge": s.unrestricted_max_edge,
+                "max_vision_tokens": s.unrestricted_max_vision_tokens,
+                "max_tokens": s.unrestricted_max_tokens,
+                "generate_timeout_s": s.unrestricted_generate_timeout_s,
+                "confirm_above_vision_tokens": s.confirm_above_vision_tokens,
+                "decoder_max_frames": DECODER_MAX_FRAMES,
+                "hard_max_vision_tokens": HARD_MAX_VISION_TOKENS,
+            },
+            # So the expression section can describe itself — and say why it is
+            # missing when the pass is off — instead of hardcoding the numbers.
+            "expressions": {
+                "face_pass": s.face_pass,
+                "face_max_frames": s.face_max_frames,
+                "face_max_edge": s.face_max_edge,
+            },
         }
         return body
 
@@ -195,6 +305,19 @@ def create_app(engine: Any | None = None, settings: Settings | None = None) -> F
 
 
 # --- helpers ------------------------------------------------------------------
+
+
+def _estimate_s(tokens: int, s: Settings) -> float:
+    """Rough wall clock for a run of this size. Display only — never a limit.
+
+    Quadratic in vision tokens: prefill dominates the run and attention is quadratic,
+    so a straight line fitted at the sampled path underestimates every-frame runs by
+    3x. Measured 21 s / 90 s / 693 s at 1,980 / 10,764 / 50,600 tokens on this
+    machine (NOTES.md M10). The UI renders "roughly N minutes" — precision beyond
+    that would claim more than a three-point fit on one laptop can support.
+    """
+    k = tokens / 1000.0
+    return round(s.estimate_fixed_s + s.estimate_s_per_ktok * k + s.estimate_s_per_ktok2 * k * k, 1)
 
 
 async def _save_upload(file: UploadFile, dest: Path, max_upload_mb: float) -> int:
@@ -235,13 +358,56 @@ def _persist(job: Job, settings: Settings) -> None:
         extra["engine"] = {
             "n_frames": result.n_frames,
             "frame_size": list(result.frame_size),
+            "effective_fps": round(result.effective_fps, 3),
+            "all_frames": result.all_frames,
             "vision_tokens": result.vision_tokens,
             "prompt_tokens": result.prompt_tokens,
             "generation_tokens": result.generation_tokens,
             "finish_reason": result.finish_reason,
             "peak_memory_gb": round(result.peak_memory_gb, 2),
+            # The M5 signal, stored per result so M7 can show it and M8 can compare
+            # across prompt versions. The names alone are not enough — the UI would
+            # have to re-derive the denominator, and the scoring rules live in
+            # prompts.py. See PLAN.md M5.
             "unknown_fields": result.unknown_field_names,
+            "scored_fields": len(prompts.scored_fields()),
+            "unknown_fraction": (
+                None
+                if result.unknown_fraction is None
+                else round(result.unknown_fraction, 3)
+            ),
         }
+    # The M9 face pass. Shaped like the top-level record on purpose — status,
+    # analysis, raw_text, sampling, engine — so the frontend reads it the same way it
+    # reads the main result. Absent entirely on results written before M9.
+    fp = getattr(result, "faces", None)
+    if fp is not None:
+        extra["expressions"] = {
+            "status": fp.status,
+            "prompt_version": fp.prompt_version,
+            "analysis": fp.parsed.model_dump() if fp.parsed is not None else None,
+            # Kept whatever happened, exactly as for the main pass (hard rule 6).
+            "raw_text": fp.raw_text,
+            "parse_error": fp.parse_error,
+            "error": fp.error,
+            "sampling": {
+                "n_frames": fp.n_frames,
+                "frame_size": list(fp.frame_size),
+                # The frontend divides `timeline[].frame` by this to get seconds.
+                "effective_fps": round(fp.effective_fps, 3),
+                "vision_tokens": fp.vision_tokens,
+            },
+            "engine": {
+                "generation_tokens": fp.generation_tokens,
+                "finish_reason": fp.finish_reason,
+                "face_count": fp.parsed.face_count if fp.parsed is not None else 0,
+                "timeline_out_of_range": fp.timeline_out_of_range,
+                "unknown_face_ids": fp.unknown_face_ids,
+                "face_count_mismatch": fp.face_count_mismatch,
+                "duplicate_face_ids": fp.duplicate_face_ids,
+            },
+        }
+
     if job.status == FAILED:
         extra["error"] = {"code": job.error_code, "message": job.error_message}
     if result is not None and getattr(result, "parse_error", None):

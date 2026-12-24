@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Analyzer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="bar">
+  <h1>Video Analyzer</h1>
+  <div class="health" id="health" aria-live="polite">
+    <span class="dot" id="health-dot"></span>
+    <span id="health-text">checking…</span>
+  </div>
+</header>
+
+<main>
+
+  <!-- Step 1: pick a file ------------------------------------------------- -->
+  <section id="pane-drop">
+    <div class="drop" id="drop" tabindex="0" role="button"
+         aria-label="Drop a video here, or press Enter to choose a file">
+      <p class="drop-title">Drop a video here</p>
+      <p class="drop-sub">or <button type="button" class="link" id="browse">choose a file</button></p>
+      <p class="drop-limits" id="drop-limits">&nbsp;</p>
+      <!-- The real input, kept for keyboard and screen-reader users; the drop zone
+           is the decoration on top of it, not a replacement for it. -->
+      <input type="file" id="file" accept="video/*" hidden>
+    </div>
+    <!-- Set before choosing a file: it is sent with the upload, not applied after. -->
+    <div class="option">
+      <label class="switch" for="all-frames">
+        <input type="checkbox" id="all-frames">
+        <span class="track"><span class="knob"></span></span>
+        <span class="switch-label">Send every frame</span>
+      </label>
+      <p class="sub" id="all-frames-note"></p>
+    </div>
+    <!-- M10. Lifts the policy caps only: the decoder's 768-frame ceiling and the
+         model's context window are still enforced, and still reject. -->
+    <div class="option">
+      <label class="switch" for="unrestricted">
+        <input type="checkbox" id="unrestricted">
+        <span class="track"><span class="knob"></span></span>
+        <span class="switch-label">Unrestricted</span>
+      </label>
+      <p class="sub" id="unrestricted-note"></p>
+    </div>
+
+    <!-- The confirm step. Filled from a dry run against the real file, so these
+         numbers are the plan itself, not an approximation of it. -->
+    <div class="cost" id="cost" hidden>
+      <p class="cost-line" id="cost-line"></p>
+      <p class="sub" id="cost-sub"></p>
+      <div class="cost-actions">
+        <button type="button" class="primary" id="cost-go">Run it</button>
+        <button type="button" class="link" id="cost-cancel">Cancel</button>
+      </div>
+    </div>
+
+    <p class="note">
+      Runs entirely on this machine. Nothing is uploaded anywhere.
+      The model sees <strong>frames only</strong> &mdash; it cannot hear the video.
+    </p>
+    <div class="error" id="drop-error" hidden></div>
+  </section>
+
+  <!-- Step 2 + 3: progress and results ------------------------------------ -->
+  <section id="pane-work" hidden>
+
+    <div class="columns">
+
+      <div class="col-left">
+        <div class="card">
+          <video id="preview" controls muted playsinline></video>
+          <p class="filename" id="filename"></p>
+          <p class="plan" id="plan"></p>
+        </div>
+
+        <div class="card" id="status-card">
+          <div class="stages" id="stages"></div>
+          <div class="bar-track" id="bar-track"><div class="bar-fill" id="bar-fill"></div></div>
+          <p class="status-line">
+            <span id="status-text">queued</span>
+            <span class="elapsed" id="elapsed"></span>
+          </p>
+          <p class="hint" id="hint"></p>
+        </div>
+
+        <button type="button" class="secondary" id="again" hidden>Analyze another video</button>
+      </div>
+
+      <div class="col-right">
+        <div class="error" id="job-error" hidden></div>
+
+        <!-- Shown when the model produced output that did not validate. -->
+        <div class="warn" id="partial" hidden></div>
+
+        <div class="card" id="result-card" hidden>
+          <div class="result-head">
+            <h2>Summary</h2>
+            <span class="metric" id="metric" title="How many of the scored fields came back with a real answer rather than &quot;unknown&quot;."></span>
+          </div>
+          <p class="summary" id="r-summary"></p>
+
+          <div class="stats" id="r-stats"></div>
+
+          <dl class="facts" id="r-facts"></dl>
+
+          <div class="block" id="b-actions">
+            <h3>Actions</h3>
+            <ol id="r-actions"></ol>
+          </div>
+
+          <div class="block" id="b-people">
+            <h3>People <span class="count" id="r-people-count"></span></h3>
+            <ul class="people" id="r-people"></ul>
+          </div>
+
+          <div class="block" id="b-objects">
+            <h3>Objects</h3>
+            <ul class="chips" id="r-objects"></ul>
+          </div>
+
+          <div class="block" id="b-ocr">
+            <h3>On-screen text</h3>
+            <p class="sub">Text visible in the frames. Not speech &mdash; there is no audio.</p>
+            <ul class="chips" id="r-ocr"></ul>
+          </div>
+        </div>
+
+        <!-- The M9 face pass. Its own card, independent of whether the main
+             analysis above validated -- it is a second, separate generation and
+             is rendered whenever it produced something, per CLAUDE.md ("non-fatal,
+             never silent"). -->
+        <div class="card" id="expr-card" hidden>
+          <div class="result-head">
+            <h2>Faces &amp; expressions</h2>
+          </div>
+          <p class="sub">
+            The model describing what it sees in words, not a measurement &mdash; there
+            is no face mesh or landmark tracking here.
+          </p>
+          <div id="expr-status"></div>
+          <div class="expr-faces" id="expr-faces"></div>
+          <div class="expr-timeline" id="expr-timeline"></div>
+          <p class="expr-overall" id="expr-overall" hidden></p>
+        </div>
+
+        <details class="card raw" id="raw-card" hidden>
+          <summary>
+            <span id="raw-label">Raw JSON</span>
+            <button type="button" class="copy" id="copy">Copy</button>
+          </summary>
+          <pre id="raw"></pre>
+          <dl class="facts run" id="r-run"></dl>
+        </details>
+      </div>
+
+    </div>
+  </section>
+
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

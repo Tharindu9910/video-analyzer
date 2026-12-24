@@ -1,0 +1,389 @@
+/* Video Analyzer. No framework, no build step, no CDN (CLAUDE.md hard rule 8). */
+
+:root {
+  --bg: #14161a;
+  --panel: #1c1f25;
+  --panel-2: #23272f;
+  --line: #2f3540;
+  --text: #e6e8ec;
+  --muted: #99a1ae;
+  --accent: #6aa9ff;
+  --ok: #4ec98a;
+  --warn: #e9b949;
+  --bad: #ef6f6f;
+  --radius: 10px;
+
+  /* Expression valence tiers -- fixed dark-surface steps from the status palette,
+     distinct from --ok/--warn/--bad above so a tier swatch never impersonates the
+     job-status colors used elsewhere on the page. Every tier is always paired with
+     its text label (badge, tooltip, aria-label) -- never color-only. */
+  --status-good: #0ca30c;
+  --status-warning: #fab219;
+  --status-serious: #ec835a;
+  --status-critical: #d03b3b;
+  --status-muted: #99a1ae;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.55 ui-sans-serif, -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
+}
+
+h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
+h2 { font-size: 15px; margin: 0; }
+h3 { font-size: 13px; margin: 0 0 8px; text-transform: uppercase;
+     letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+
+main { max-width: 1180px; margin: 0 auto; padding: 28px 20px 64px; }
+
+/* --- header ---------------------------------------------------------------- */
+
+.bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; padding: 14px 20px;
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.health { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.ok  { background: var(--ok); }
+.dot.bad { background: var(--bad); }
+
+/* --- drop zone ------------------------------------------------------------- */
+
+.drop {
+  border: 2px dashed var(--line);
+  border-radius: 14px;
+  padding: 56px 24px;
+  text-align: center;
+  background: var(--panel);
+  transition: border-color .15s, background .15s;
+  cursor: pointer;
+}
+.drop:hover, .drop:focus-visible { border-color: var(--accent); outline: none; }
+.drop.over { border-color: var(--accent); background: #1d2431; }
+.drop-title { font-size: 19px; margin: 0 0 6px; }
+.drop-sub { margin: 0; color: var(--muted); }
+.drop-limits { margin: 14px 0 0; color: var(--muted); font-size: 12.5px; }
+
+.link {
+  background: none; border: none; padding: 0; font: inherit;
+  color: var(--accent); cursor: pointer; text-decoration: underline;
+}
+
+.note { color: var(--muted); font-size: 13px; text-align: center; margin: 18px auto 0; max-width: 60ch; }
+
+/* --- the frame switch ------------------------------------------------------ */
+
+.option { margin: 16px auto 0; max-width: 60ch; text-align: center; }
+.option .sub { margin: 8px 0 0; }
+
+.switch { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; }
+/* The checkbox stays in the page — it is what carries focus and the accessible
+   name — and is covered by the track it draws. Never display:none. */
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch .track {
+  width: 38px; height: 22px; flex: none;
+  border-radius: 999px; background: var(--panel-2);
+  border: 1px solid var(--line);
+  transition: background .15s, border-color .15s;
+}
+.switch .knob {
+  display: block; width: 16px; height: 16px; margin: 2px;
+  border-radius: 50%; background: var(--muted);
+  transition: transform .15s, background .15s;
+}
+.switch input:checked + .track { background: var(--accent); border-color: var(--accent); }
+.switch input:checked + .track .knob { transform: translateX(16px); background: #10131a; }
+.switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch-label { font-size: 13.5px; }
+
+/* M10. The unrestricted switch reads warm rather than "on" — it costs minutes and
+   heat, so it should not look like the same routine toggle as the one above it. */
+.option.hot .switch input:checked + .track { background: var(--warn); border-color: var(--warn); }
+.option.hot .switch-label { color: var(--warn); }
+
+/* --- the cost confirmation ------------------------------------------------- */
+
+.cost {
+  margin: 18px auto 0; max-width: 60ch; text-align: center;
+  background: var(--panel); border: 1px solid var(--warn);
+  border-radius: var(--radius); padding: 16px;
+}
+.cost-line { margin: 0; font-size: 14.5px; font-variant-numeric: tabular-nums; color: var(--warn); }
+.cost .sub { margin: 8px 0 0; text-align: center; }
+.cost-actions { display: flex; gap: 14px; align-items: center; justify-content: center; margin-top: 14px; }
+
+.primary {
+  font: inherit; font-size: 13.5px; padding: 7px 16px; cursor: pointer;
+  color: #10131a; background: var(--warn);
+  border: 1px solid var(--warn); border-radius: 6px;
+}
+.primary:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+/* --- layout ---------------------------------------------------------------- */
+
+.columns { display: grid; grid-template-columns: minmax(280px, 360px) 1fr; gap: 20px; align-items: start; }
+@media (max-width: 860px) { .columns { grid-template-columns: 1fr; } }
+
+.col-left { display: flex; flex-direction: column; gap: 16px; position: sticky; top: 20px; }
+@media (max-width: 860px) { .col-left { position: static; } }
+.col-right { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+
+video { width: 100%; border-radius: 6px; background: #000; display: block; max-height: 46vh; }
+.filename { margin: 10px 0 0; font-size: 13px; color: var(--muted); word-break: break-all; }
+.plan { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+.plan.heavy { color: var(--warn); }
+
+/* --- progress -------------------------------------------------------------- */
+
+.stages { display: flex; gap: 6px; margin-bottom: 12px; }
+.stage {
+  flex: 1; text-align: center; font-size: 10.5px; letter-spacing: .05em;
+  text-transform: uppercase; color: var(--muted);
+  padding: 5px 2px; border-radius: 5px; background: var(--panel-2);
+  border: 1px solid transparent;
+}
+.stage.done { color: var(--ok); }
+.stage.now  { color: var(--text); border-color: var(--accent); background: #21293a; }
+
+.bar-track { height: 5px; border-radius: 3px; background: var(--panel-2); overflow: hidden; }
+.bar-fill { height: 100%; width: 0; background: var(--accent); transition: width .3s ease; }
+
+/* Indeterminate: a shuttling sliver. Used while the stage is real but its
+   internal progress is not observable (notably the ~20 s prefill). Never a
+   percentage we made up. */
+.bar-track.indeterminate .bar-fill {
+  width: 34%; transition: none;
+  animation: shuttle 1.15s ease-in-out infinite;
+}
+@keyframes shuttle {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(295%); }
+}
+.bar-track.settled .bar-fill { width: 100%; background: var(--ok); }
+.bar-track.failed  .bar-fill { width: 100%; background: var(--bad); }
+
+.status-line { display: flex; justify-content: space-between; gap: 10px; margin: 10px 0 0; font-size: 13.5px; }
+.elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
+.hint { margin: 6px 0 0; font-size: 12.5px; color: var(--muted); min-height: 1.2em; }
+
+/* --- results --------------------------------------------------------------- */
+
+.result-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.metric { font-size: 12px; color: var(--muted); white-space: nowrap; cursor: help; }
+.metric.low { color: var(--warn); }
+
+.summary { margin: 0 0 18px; font-size: 15.5px; line-height: 1.6; }
+
+/* --- at-a-glance stat tiles ------------------------------------------------- */
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); gap: 8px; margin: 0 0 18px; }
+.stat {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
+  padding: 9px 12px;
+}
+.stat-value { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.stat-label { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin-top: 2px; }
+
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 7px 16px; margin: 0 0 18px; font-size: 14px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 0; }
+.facts.run { margin: 14px 0 0; font-size: 12.5px; }
+.facts.run dd { display: block; }
+
+.conf {
+  display: inline-flex; align-items: center;
+  font-size: 11px; color: var(--muted); margin-left: 8px;
+  border: 1px solid var(--line); border-radius: 20px; padding: 1px 8px 1px 7px;
+  white-space: nowrap;
+}
+.conf.lo { color: var(--warn); border-color: #4a4130; }
+
+/* --- meters ------------------------------------------------------------------
+   Fill carries the value; the track is a lighter step of the same hue so state
+   reads across the whole bar, not just at the fill's edge. */
+
+.meter {
+  display: inline-block; width: 46px; height: 4px; margin-left: 6px;
+  border-radius: 2px; background: rgba(106, 169, 255, .18); overflow: hidden; vertical-align: middle;
+}
+.meter-fill { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
+.conf.lo .meter { background: rgba(233, 185, 73, .2); }
+.conf.lo .meter-fill { background: var(--warn); }
+
+.meter-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-top: 6px; }
+.meter-row .meter-label { flex: none; width: 72px; }
+.meter-row .meter { flex: 1; width: auto; height: 6px; margin-left: 0; }
+.meter-row .meter-pct {
+  flex: none; width: 34px; text-align: right; color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- expression / valence swatches -------------------------------------------
+   Identity lives in the adjacent text label; the dot is a supporting cue, never
+   the only signal (dataviz: "identity is never color-alone"). */
+
+.dot.tier-good     { background: var(--status-good); }
+.dot.tier-warning  { background: var(--status-warning); }
+.dot.tier-serious  { background: var(--status-serious); }
+.dot.tier-critical { background: var(--status-critical); }
+.dot.tier-muted    { background: var(--status-muted); }
+
+.badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: 20px; padding: 3px 11px 3px 8px; font-size: 12.5px;
+}
+.badge .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.badge.secondary { color: var(--muted); }
+.badge-then { color: var(--muted); font-size: 11px; }
+
+.block { margin-top: 18px; }
+.block ol, .block ul { margin: 0; padding-left: 20px; }
+.block ol li { margin-bottom: 5px; }
+.sub { margin: -4px 0 8px; font-size: 12.5px; color: var(--muted); }
+.count { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; }
+
+.chips { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 7px; }
+.chips li {
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 20px; padding: 3px 11px; font-size: 13px;
+}
+.chips li .n { color: var(--muted); margin-left: 5px; }
+
+/* Inline chip run used inside a <dd> (e.g. Mood split on commas) -- same look
+   as .chips li but valid outside a list container. */
+.chip-row { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.chip {
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 20px; padding: 2px 10px; font-size: 13px;
+}
+
+.people { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.people li { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.people .who { font-weight: 600; }
+.people .what { color: var(--muted); font-size: 13.5px; }
+.people .wear { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+
+.empty { color: var(--muted); font-style: italic; font-size: 13.5px; }
+
+/* --- faces & expressions (M9) ------------------------------------------------ */
+
+.expr-faces { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; }
+.expr-face { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.expr-face-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.expr-face-id { font-weight: 600; font-size: 13.5px; }
+.expr-face-pos { color: var(--muted); font-size: 12px; }
+
+.expr-badges { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 9px; }
+
+.expr-desc { margin: 9px 0 0; font-size: 13px; color: var(--muted); }
+
+.expr-tags { display: flex; gap: 16px; margin-top: 9px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+.expr-tags b { color: var(--text); font-weight: 500; }
+
+.expr-cues { list-style: none; padding: 0; margin: 9px 0 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.expr-cues li { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; font-size: 12px; }
+.expr-cues li b { color: var(--text); font-weight: 600; text-transform: capitalize; }
+
+.expr-notes { margin: 9px 0 0; font-size: 12.5px; color: var(--muted); font-style: italic; }
+
+.expr-empty { color: var(--muted); font-style: italic; font-size: 13.5px; margin: 12px 0 0; }
+.expr-note { font-size: 13px; color: var(--muted); margin: 12px 0 0; }
+
+.expr-overall {
+  margin: 16px 0 0; padding-top: 14px; border-top: 1px solid var(--line);
+  font-size: 13.5px; line-height: 1.5;
+}
+
+/* The expression-change timeline. A hairline axis with discrete markers -- no
+   connecting line, because expression is categorical, not a magnitude that
+   interpolates between frames. */
+
+.expr-timeline { margin-top: 18px; }
+.expr-track-row + .expr-track-row { margin-top: 20px; }
+.expr-track-label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 10px; }
+
+.expr-track { position: relative; height: 24px; margin: 0 10px; }
+.expr-track::before {
+  content: ''; position: absolute; left: 0; right: 0; top: 50%;
+  height: 1px; background: var(--line);
+}
+.expr-marker {
+  position: absolute; top: 50%; transform: translate(-50%, -50%);
+  width: 24px; height: 24px; padding: 0; margin: 0;
+  border: none; background: none; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+}
+.expr-marker .dot {
+  display: block; width: 10px; height: 10px; border-radius: 50%;
+  border: 2px solid var(--panel-2); box-shadow: 0 0 0 1px var(--line);
+  transition: box-shadow .1s;
+}
+.expr-marker:hover .dot, .expr-marker:focus-visible .dot {
+  box-shadow: 0 0 0 1px var(--line), 0 0 0 3px var(--accent);
+}
+.expr-marker:focus-visible { outline: none; }
+
+.expr-track-ends {
+  display: flex; justify-content: space-between; margin: 6px 10px 0;
+  font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+
+.expr-tooltip {
+  position: fixed; z-index: 50; max-width: 240px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+  padding: 8px 10px; font-size: 12.5px; line-height: 1.4;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .4); pointer-events: none;
+}
+.expr-tooltip .tt-value { font-weight: 600; color: var(--text); }
+.expr-tooltip .tt-sub { color: var(--muted); margin-top: 2px; }
+
+/* --- raw pane -------------------------------------------------------------- */
+
+.raw summary {
+  cursor: pointer; display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; font-size: 13px; color: var(--muted); list-style: revert;
+}
+.raw summary::marker { color: var(--muted); }
+.raw pre {
+  margin: 12px 0 0; padding: 12px; background: #101216;
+  border: 1px solid var(--line); border-radius: 6px;
+  overflow: auto; max-height: 55vh;
+  font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+  white-space: pre-wrap; word-break: break-word;
+}
+.copy {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer;
+}
+.copy:hover { border-color: var(--accent); }
+
+/* --- messages -------------------------------------------------------------- */
+
+.error, .warn {
+  border-radius: var(--radius); padding: 14px 16px; font-size: 14px;
+  border: 1px solid; line-height: 1.5;
+}
+.error { background: #2a1b1c; border-color: #58343a; color: #ffd9d9; }
+.warn  { background: #292217; border-color: #5a4a2a; color: #f3e3c0; }
+.error strong, .warn strong { display: block; margin-bottom: 3px; }
+.error code, .warn code { font-size: 12px; opacity: .8; }
+#drop-error { margin-top: 16px; }
+
+.secondary {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 8px; padding: 9px 14px; font-size: 14px; cursor: pointer;
+}
+.secondary:hover { border-color: var(--accent); }

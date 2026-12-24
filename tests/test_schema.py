@@ -8,7 +8,18 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from backend.schema import SCHEMA_VERSION, Confidence, Detection, Person, VideoAnalysis
+from backend.schema import (
+    SCHEMA_VERSION,
+    Confidence,
+    Detection,
+    ExpressionAnalysis,
+    ExpressionMoment,
+    FaceCue,
+    FaceExpression,
+    Person,
+    VideoAnalysis,
+    check_expression_consistency,
+)
 
 # A hand-written example of exactly what we expect the model to emit at M5.
 # Also serves as the one-shot example the prompt is built from.
@@ -143,3 +154,188 @@ def test_json_schema_is_generatable():
     assert props["location_type"]["enum"] == ["indoor", "outdoor", "mixed", "unknown"]
     assert "clear" in props["weather"]["enum"]
     assert "handheld" in props["camera_movement"]["enum"]
+
+
+# --- M9: advanced expression analysis ----------------------------------------
+
+VALID_EXPRESSIONS = {
+    "faces_visible": True,
+    "face_count": 1,
+    "faces": [
+        {
+            "face_id": 1,
+            "position": "centre of frame",
+            "description": "adult with short hair",
+            "dominant_expression": "happy",
+            "secondary_expression": "neutral",
+            "intensity": 0.55,
+            "head_pose": "facing_camera",
+            "gaze": "at_camera",
+            "cues": [{"region": "mouth", "observation": "corners raised"}],
+            "notes": "Smiles throughout the second half.",
+            "confidence": 0.4,
+        }
+    ],
+    "timeline": [
+        {"face_id": 1, "frame": 0, "expression": "neutral", "change": "resting"},
+        {"face_id": 1, "frame": 7, "expression": "happy", "change": "starts smiling"},
+    ],
+    "overall": "One face, moving from neutral to a clear smile.",
+}
+
+
+def test_expression_example_round_trips():
+    parsed = ExpressionAnalysis.model_validate_json(json.dumps(VALID_EXPRESSIONS))
+
+    assert parsed.faces_visible is True
+    assert parsed.faces[0].dominant_expression == "happy"
+    assert parsed.faces[0].cues[0].region == "mouth"
+    # A frame ORDINAL, not seconds. The frontend divides by effective_fps.
+    assert parsed.timeline[1].frame == 7
+
+    again = ExpressionAnalysis.model_validate_json(parsed.model_dump_json())
+    assert again == parsed
+
+
+def test_no_faces_is_a_valid_answer():
+    """The whole point of `faces_visible`: "nobody legible" must not need a fake face."""
+    parsed = ExpressionAnalysis.model_validate(
+        {"faces_visible": False, "face_count": 0, "overall": "No faces in this clip."}
+    )
+    assert parsed.faces == []
+    assert parsed.timeline == []
+
+
+def test_consistency_checks_pass_on_a_well_formed_answer():
+    parsed = ExpressionAnalysis.model_validate(VALID_EXPRESSIONS)
+    checks = check_expression_consistency(parsed, n_frames=16)
+
+    assert not any(checks)
+
+
+def test_consistency_catches_a_timeline_ordinal_past_the_last_frame():
+    """Measured on the first working run: `frame: 16` on a 16-frame clip.
+
+    The grammar's bound is a fixed `le=768` and cannot know this clip's count.
+    """
+    parsed = ExpressionAnalysis.model_validate(VALID_EXPRESSIONS)
+    parsed.timeline[0].frame = 16
+
+    assert check_expression_consistency(parsed, n_frames=16).timeline_out_of_range == 1
+    # ...and is in range for a longer clip. The check is about the clip, not the value.
+    assert check_expression_consistency(parsed, n_frames=32).timeline_out_of_range == 0
+
+
+def test_consistency_catches_a_duplicated_face_id():
+    """Also measured on the first working run: `face_count: 1`, two entries, both id 1.
+
+    Nothing caught this before the M9 fix, because `faces` was always empty.
+    """
+    parsed = ExpressionAnalysis.model_validate(VALID_EXPRESSIONS)
+    parsed.faces.append(parsed.faces[0].model_copy())
+    checks = check_expression_consistency(parsed, n_frames=16)
+
+    assert checks.duplicate_face_ids == [parsed.faces[0].face_id]
+    # The same mutation also desynchronises the model's own count.
+    assert checks.face_count_mismatch is True
+
+
+def test_consistency_catches_a_face_count_that_disagrees_with_the_list():
+    parsed = ExpressionAnalysis.model_validate(VALID_EXPRESSIONS)
+    parsed.face_count = len(parsed.faces) + 3
+
+    assert check_expression_consistency(parsed, n_frames=16).face_count_mismatch is True
+
+
+def test_consistency_catches_a_timeline_id_that_was_never_listed():
+    parsed = ExpressionAnalysis.model_validate(VALID_EXPRESSIONS)
+    parsed.timeline[0].face_id = 9
+
+    assert check_expression_consistency(parsed, n_frames=16).unknown_face_ids == [9]
+
+
+def test_consistency_is_clean_on_the_no_faces_answer():
+    """The empty branch must not read as four defects."""
+    parsed = ExpressionAnalysis.model_validate(
+        {"faces_visible": False, "face_count": 0, "overall": "No faces in this clip."}
+    )
+
+    assert not any(check_expression_consistency(parsed, n_frames=16))
+
+
+@pytest.mark.parametrize(
+    "mutation, reason",
+    [
+        ({"face_count": -1}, "negative count"),
+        # Not "yes"/"no" — pydantic coerces those, so they are not malformed input.
+        ({"faces_visible": None}, "null where a bool is required"),
+        ({"faces": None}, "None where a list is required"),
+        ({"overall": None}, "null overall"),
+        ({"extra_field": "nope"}, "extra='forbid' must reject unknown keys"),
+        ({"faces": [{**VALID_EXPRESSIONS["faces"][0], "face_id": 0}]}, "face_id is 1-based"),
+        ({"faces": [{**VALID_EXPRESSIONS["faces"][0], "intensity": 1.5}]}, "intensity out of 0-1"),
+        ({"faces": [{**VALID_EXPRESSIONS["faces"][0], "confidence": -0.1}]}, "confidence below 0"),
+        (
+            {"faces": [{**VALID_EXPRESSIONS["faces"][0], "dominant_expression": "smug"}]},
+            "plausible-but-not-allowed expression",
+        ),
+        (
+            {"faces": [{**VALID_EXPRESSIONS["faces"][0], "head_pose": "upside_down"}]},
+            "value outside the HeadPose Literal set",
+        ),
+        (
+            {"faces": [{**VALID_EXPRESSIONS["faces"][0], "cues": [{"region": "ears", "observation": "x"}]}]},
+            "ears is not a FaceRegion",
+        ),
+        ({"timeline": [{**VALID_EXPRESSIONS["timeline"][0], "frame": -1}]}, "negative ordinal"),
+        (
+            {"timeline": [{**VALID_EXPRESSIONS["timeline"][0], "frame": 3.5}]},
+            "a fractional frame is a timestamp in disguise",
+        ),
+        ({"faces": [VALID_EXPRESSIONS["faces"][0]] * 7}, "over max_length=6"),
+        ({"timeline": [VALID_EXPRESSIONS["timeline"][0]] * 17}, "over max_length=16"),
+    ],
+)
+def test_malformed_expressions_raise(mutation, reason):
+    bad = {**VALID_EXPRESSIONS, **mutation}
+    with pytest.raises(ValidationError):
+        ExpressionAnalysis.model_validate_json(json.dumps(bad))
+
+
+@pytest.mark.parametrize(
+    "model, payload",
+    [
+        (FaceCue, {"region": "brows", "observation": "raised", "weight": 0.5}),
+        (
+            ExpressionMoment,
+            {**VALID_EXPRESSIONS["timeline"][0], "at_s": 1.0},
+        ),
+        (
+            FaceExpression,
+            {**VALID_EXPRESSIONS["faces"][0], "landmarks": [[0, 0]]},
+        ),
+    ],
+)
+def test_expression_models_forbid_extra(model, payload):
+    """`at_s` and `landmarks` specifically: neither is something this can produce."""
+    with pytest.raises(ValidationError):
+        model.model_validate(payload)
+
+
+def test_expression_json_schema_is_generatable():
+    """Compiled into the face pass's grammar at startup, and rendered into its prompt."""
+    js = ExpressionAnalysis.model_json_schema()
+    assert js["additionalProperties"] is False
+
+    defs = js["$defs"]
+    assert "neutral" in defs["FaceExpression"]["properties"]["dominant_expression"]["enum"]
+    assert "profile" in defs["FaceExpression"]["properties"]["head_pose"]["enum"]
+    assert "at_camera" in defs["FaceExpression"]["properties"]["gaze"]["enum"]
+    assert "brows" in defs["FaceCue"]["properties"]["region"]["enum"]
+
+    # The bounds are what stop the M5 repetition loop, and llguidance only enforces
+    # what reaches the schema. Every list and free-text field needs one.
+    blob = json.dumps(js)
+    assert "maxItems" in blob and "maxLength" in blob
+    assert js["properties"]["faces"]["maxItems"] == 6
+    assert js["properties"]["timeline"]["maxItems"] == 16

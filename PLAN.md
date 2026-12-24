@@ -1,8 +1,8 @@
 # Video Analyzer — Implementation Plan
 
 Target: MacBook Air M4, 24 GB. Model: **Qwen2.5-VL-7B-Instruct-4bit (MLX)**, already present
-at `./model/`.
-Read `CLAUDE.md` first. Work M0 → M8 in order.
+at `./models/Qwen2.5-VL-7B/`.
+Read `CLAUDE.md` first. Work M0 → M9 in order.
 
 ---
 
@@ -15,7 +15,7 @@ video-analyzer/
 ├── NOTES.md              # you write this: verified API facts, benchmarks, deviations
 ├── requirements.txt
 ├── .env.example
-├── model/                # ALREADY PRESENT — do not modify
+├── models/Qwen2.5-VL-7B/ # ALREADY PRESENT — do not modify
 ├── backend/
 │   ├── __init__.py
 │   ├── main.py           # FastAPI app, lifespan, routes, static mount
@@ -43,7 +43,7 @@ video-analyzer/
 
 ## M0 — Repo skeleton and sample clips
 
-- Create the tree above. `.gitignore`: `.venv/`, `model/`, `data/`, `__pycache__/`.
+- Create the tree above. `.gitignore`: `.venv/`, `models/`, `data/`, `__pycache__/`.
 - Put three clips in `samples/`, all ≤ 30 s:
   - `simple.mp4` — one person, one indoor location, static camera
   - `text.mp4` — contains legible on-screen or in-frame text (tests OCR)
@@ -87,8 +87,8 @@ python -c "import mlx_vlm.video_generate as v; import inspect; print(inspect.sig
 python -c "import qwen_vl_utils" || echo "qwen_vl_utils not installed"
 ```
 
-Also inspect `./model/`. Confirm `config.json` shows the Qwen2.5-VL architecture and a
-`quantization` block with `"bits": 4`, then `du -sh model/` — expect roughly 4.5–5 GB. If it's
+Also inspect `./models/Qwen2.5-VL-7B/`. Confirm `config.json` shows the Qwen2.5-VL architecture and a
+`quantization` block with `"bits": 4`, then `du -sh models/Qwen2.5-VL-7B/` — expect roughly 4.5–5 GB. If it's
 materially different, stop and say so before proceeding.
 
 **Then verify the chat template handles vision.** This is the highest-value five minutes in the
@@ -122,7 +122,7 @@ Answer these in `NOTES.md` before writing any engine code:
    This matters more at 4-bit than it would at 8-bit, since instruction-following on strict
    output formats is one of the first things quantization erodes.
 4. What knobs exist for resolution and frame count (`max_pixels`, `fps`, `resize_shape`)?
-5. Does the 0.1.11-era conversion in `model/` load cleanly on the installed 0.6.x? If not,
+5. Does the 0.1.11-era conversion in `models/Qwen2.5-VL-7B/` load cleanly on the installed 0.6.x? If not,
    re-quantize from the original weights rather than debugging the old artifact.
 
 **Then run one throwaway CLI inference** to prove the model loads at all:
@@ -373,6 +373,12 @@ Vanilla HTML/CSS/JS, no build step, no framework, no CDN dependencies.
 **Done when:** drag a clip in, watch stages progress, and see both views populate. Test one
 oversized file and one non-video file and confirm the errors are legible.
 
+**Outcome: done.** `frontend/index.html` + `style.css` + `app.js`, 3 files, no build step.
+The "partial-parse case" turned out to be reachable after all — not via the repair path that was
+never built, but by hitting `max_tokens` mid-object; see NOTES.md "Pre-M7". Also added, because
+the plan predates the M5 metric existing: the fraction of scored fields that came back answered,
+shown on the result card.
+
 ---
 
 ## M8 — Tuning (final milestone)
@@ -400,6 +406,64 @@ settings, stop and report. Do not continue into the list below.
 
 ---
 
+## M9 — Advanced expression analysis
+
+Added after M8 was scoped, at the user's explicit request and with the cost stated and
+accepted. It was not part of the original build; do not treat its presence as licence to
+add further sections the same way.
+
+A **second constrained generation** per analysis, over its own normalization of the
+original upload at `face_max_edge` (784) instead of `max_edge` (560), producing a
+per-face expression summary and a change timeline. Its own root model
+(`ExpressionAnalysis`), own prompt (`FACE_PROMPT_VERSION`), own compiled grammar.
+
+**What this is not.** Qwen2.5-VL emits text, not landmarks. There is no face mesh, no
+blendshape score, no action unit — `cues` is the model describing a region of a face in
+words. MediaPipe was the alternative (~1–2 s, real 478-point landmarks) and was
+considered and declined: no new dependency was worth more than the resolution. If
+measured geometry is ever wanted, that is a separate piece of work, not an edit to this
+schema. Never name a field here `landmarks`, `blendshape`, `mesh` or `au_*`.
+
+Design points that are load-bearing:
+
+- **A separate schema, not new fields on `VideoAnalysis`.** That model is rendered into
+  the main prompt and compiled into the main grammar; four more nested models would
+  inflate every generation, and the main pass only sees 560 px frames.
+- **Runs after the main pass, inside the same lock.** The primary analysis is already in
+  hand, so a face pass that fails costs nothing.
+- **Non-fatal, never silent.** Any exception becomes `FacePass(status="failed")`, logged
+  with a traceback, written to the result file, rendered in the UI. `except: pass` is not
+  what non-fatal means. A failed or invalid face pass must never fail the job.
+- **`timeline[].frame` is an ordinal, not seconds.** The model can count the frames in
+  front of it; it cannot ground a timestamp. The frontend divides by `effective_fps`.
+- **Both logits processors must be `.clone()`d.** This is now the *second* generation of
+  every analysis — exactly the position where a spent llguidance matcher silently stops
+  constraining. See NOTES.md M5 bug 2.
+- **`scored_fields()` stays at 9.** The denominator is stored in every result file since
+  M5; changing it would invalidate the M5 baseline and every M8 comparison.
+
+Acceptance:
+- `pytest -q` passes, including the non-fatal cases for all four `FacePass` states.
+- `scripts/smoke_test.py` on a clip with a legible face reports faces, a timeline whose
+  times fall inside the clip, and `0` for both consistency counters.
+- Two analyses back to back in one server session, and the second is not llguidance's
+  own grammar spec.
+- `VA_FACE_PASS=false` and `VA_FACE_MAX_TOKENS=40` both leave the main analysis intact.
+- `NOTES.md` M9 records wall-clock before/after, `expressions_s`, peak memory, and
+  whether `face_max_edge=784` earned its latency against 560.
+
+**Outcome: built at M9, and found broken when it was finally measured (2026-08-07).**
+The acceptance criterion "a clip with a legible face reports faces" had never been run —
+`samples/` had no such clip. Added one, and `face-1` returned `faces_visible: false` on
+13 of 13 runs, because that field decodes first and the prompt nudged toward "false"
+three times ahead of it. Fixed as `face-2`; `face_max_edge=784` measured and kept; two
+more consistency counters added. Full numbers in NOTES.md M9. The lesson generalises and
+M11 depends on it: **under a grammar, schema field order is decode order.**
+
+**M9 is the end of this build.** The list below still stands.
+
+---
+
 ## OUT OF SCOPE — do not build any of this
 
 The following are **deferred to a future project**, not part of this one. Do not implement them,
@@ -416,8 +480,14 @@ that is not permission — finish the milestone without it and note the friction
 - **CSV or any other export format.** JSON only.
 - **Audio transcription (Whisper).** Regardless of how much it would improve quality.
 - **Auth, users, sessions, rate limiting, deployment, Docker, HTTPS.** Localhost, single user.
+- **Any second model, of any kind.** MediaPipe, a face detector, a landmark model, an
+  embedding model, a classifier. M9 deliberately reads faces with the VLM already loaded
+  rather than adding one. `mlx_vlm` in `engine.py` is the only inference dependency.
+- **Landmark or mesh geometry.** No coordinates, no blendshapes, no action units, and no
+  schema field that implies them. M9's expression output is model inference over pixels
+  and is documented as such; do not quietly upgrade the claim.
 
-If you believe one of these has become genuinely necessary to complete M0–M8, stop and ask
+If you believe one of these has become genuinely necessary to complete M0–M9, stop and ask
 before writing any of it. Do not decide unilaterally.
 
 ---
@@ -425,7 +495,7 @@ before writing any of it. Do not decide unilaterally.
 ## Decisions already made — don't relitigate
 
 - MLX-VLM, not Ollama/llama.cpp — best Apple Silicon path for Qwen2.5-VL video input.
-- Local `./model/` path only.
+- Local `./models/Qwen2.5-VL-7B/` path only.
 - Job queue over synchronous requests — required for honest progress reporting.
 - Flat JSON files, no database — the core loop doesn't need one, and the tuning work in M8 only
   needs results to survive a browser refresh.
