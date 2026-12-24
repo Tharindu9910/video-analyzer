@@ -23,6 +23,7 @@ pydantic-settings==2.14.2
 # --- Media / arrays (transitive via mlx-vlm, pinned because backend/video.py uses them) ---
 pillow==12.3.0
 numpy==2.5.1
+opencv-python==5.0.0.93  # backend/video.py imports cv2 directly
 
 # --- Tests ---
 pytest==9.1.1
